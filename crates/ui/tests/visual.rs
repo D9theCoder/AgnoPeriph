@@ -782,6 +782,7 @@ fn capture_update_screen() {
         .with_installer(
             "AgnoPeriph-Setup-x64.exe",
             "https://github.com/D9theCoder/AgnoPeriph/releases/download/v9.9.9/AgnoPeriph-Setup-x64.exe",
+            [0; 32],
         ),
     )));
     let options = AppOptions::default()

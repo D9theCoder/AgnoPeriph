@@ -1,10 +1,12 @@
 //! App update checks: reads the latest GitHub release, downloads its Windows installer,
-//! and launches it in place (falling back to the release page when no installer asset exists).
+//! and launches it in place once its SHA-256 matches the release asset's `digest`.
+//! Without an installer asset and a usable digest, only the release page is offered.
 //!
 //! The check runs once on startup when the app options enable it, and on demand from
 //! the sidebar. An available release shows a notice above the workspace; anything else
 //! (no release, offline, GitHub error) stays quiet unless the user asked.
 
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::app::AgnoPeriphApp;
 
@@ -41,6 +44,7 @@ pub struct UpdateInfo {
     url: String,
     installer_name: Option<String>,
     installer_url: Option<String>,
+    installer_sha256: Option<[u8; 32]>,
 }
 
 impl UpdateInfo {
@@ -50,17 +54,21 @@ impl UpdateInfo {
             url: url.into(),
             installer_name: None,
             installer_url: None,
+            installer_sha256: None,
         }
     }
 
     /// Attaches a direct Windows installer asset to download and run in-app.
+    /// The download is only launched if it hashes to `sha256`.
     pub fn with_installer(
         mut self,
         name: impl Into<String>,
         download_url: impl Into<String>,
+        sha256: [u8; 32],
     ) -> Self {
         self.installer_name = Some(name.into());
         self.installer_url = Some(download_url.into());
+        self.installer_sha256 = Some(sha256);
         self
     }
 
@@ -78,6 +86,10 @@ impl UpdateInfo {
 
     pub fn installer_url(&self) -> Option<&str> {
         self.installer_url.as_deref()
+    }
+
+    pub fn installer_sha256(&self) -> Option<[u8; 32]> {
+        self.installer_sha256
     }
 
     pub fn has_installer(&self) -> bool {
@@ -108,6 +120,7 @@ pub trait ReleaseSource: Send + Sync {
 ///
 /// Falls back to GitHub's web `/releases/latest` JSON endpoint when the unauthenticated
 /// REST API hits its 60 req/hr per-IP rate limit (common on VPN/WARP/CGNAT exits).
+/// That endpoint carries no asset digest, so a fallback result only links to the release page.
 #[derive(Debug, Clone)]
 pub struct GithubReleases {
     endpoint: String,
@@ -146,18 +159,8 @@ impl ReleaseSource for GithubReleases {
                 let Ok(web_body) = fetch(&web_url, "application/json") else {
                     return Err(api_err);
                 };
-                match latest_release_from_web_json(&web_body, CURRENT_VERSION, web_base) {
-                    Ok(Some(info)) => {
-                        if let Some(installer_url) = info.installer_url()
-                            && !url_exists(installer_url)
-                        {
-                            return Ok(Some(UpdateInfo::new(info.version(), info.url())));
-                        }
-                        Ok(Some(info))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(_) => Err(api_err),
-                }
+                latest_release_from_web_json(&web_body, CURRENT_VERSION, web_base)
+                    .map_err(|_| api_err)
             }
         }
     }
@@ -198,36 +201,6 @@ fn fetch(endpoint: &str, accept: &str) -> Result<String, String> {
 #[cfg(not(windows))]
 fn fetch(_endpoint: &str, _accept: &str) -> Result<String, String> {
     Err("update checks run on Windows only".to_owned())
-}
-
-#[cfg(windows)]
-fn url_exists(url: &str) -> bool {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    if !is_valid_https_url(url) {
-        return false;
-    }
-    Command::new("curl")
-        .args([
-            "-fsSLI",
-            "--max-time",
-            "8",
-            "-A",
-            concat!("AgnoPeriph/", env!("CARGO_PKG_VERSION")),
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000)
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(not(windows))]
-fn url_exists(_url: &str) -> bool {
-    false
 }
 
 #[cfg(windows)]
@@ -333,7 +306,7 @@ fn sanitize_filename_part(raw: &str) -> String {
 /// Verifies that a downloaded file starts with the Windows PE `MZ` header.
 pub fn verify_pe_executable(path: &Path) -> Result<(), String> {
     let mut file =
-        std::fs::File::open(path).map_err(|err| format!("read the downloaded installer: {err}"))?;
+        File::open(path).map_err(|err| format!("read the downloaded installer: {err}"))?;
     let mut magic = [0u8; 2];
     file.read_exact(&mut magic)
         .map_err(|_| "downloaded installer was empty or incomplete".to_owned())?;
@@ -341,6 +314,54 @@ pub fn verify_pe_executable(path: &Path) -> Result<(), String> {
         return Err("downloaded file is not a valid Windows installer".to_owned());
     }
     Ok(())
+}
+
+/// Parses a release asset `digest` of the form `sha256:<64 hex digits>`.
+pub fn parse_sha256_digest(digest: &str) -> Option<[u8; 32]> {
+    let hex = digest.strip_prefix("sha256:")?.as_bytes();
+    if hex.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| char::from(byte).to_digit(16);
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *slot = u8::try_from((nibble(pair[0])? << 4) | nibble(pair[1])?).ok()?;
+    }
+    Some(out)
+}
+
+/// Checks the installer about to be launched against `expected`, deleting it when it differs.
+///
+/// Keep the returned handle open until the launch has started: on Windows it stops other
+/// processes from rewriting or replacing the checked file.
+pub fn verify_installer(path: &Path, expected: &[u8; 32]) -> Result<File, String> {
+    let checked = open_and_hash(path).and_then(|(file, actual)| {
+        if actual == *expected {
+            Ok(file)
+        } else {
+            Err("the downloaded installer doesn’t match the release checksum".to_owned())
+        }
+    });
+    if checked.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    checked
+}
+
+fn open_and_hash(path: &Path) -> Result<(File, [u8; 32]), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ only: no writing, renaming or deleting while the handle is open.
+        options.share_mode(0x0000_0001);
+    }
+    let read_error = |err: std::io::Error| format!("read the downloaded installer: {err}");
+    let mut file = options.open(path).map_err(read_error)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(read_error)?;
+    Ok((file, hasher.finalize().into()))
 }
 
 fn is_valid_https_url(url: &str) -> bool {
@@ -359,9 +380,9 @@ fn is_safe_exe_asset_name(name: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
-fn find_installer_asset(value: &Value) -> Option<(String, String)> {
+fn find_installer_asset(value: &Value) -> Option<(&str, &str, &Value)> {
     let assets = value.get("assets")?.as_array()?;
-    let mut fallback: Option<(String, String)> = None;
+    let mut fallback = None;
     for asset in assets {
         let Some(name) = asset.get("name").and_then(Value::as_str) else {
             continue;
@@ -377,10 +398,10 @@ fn find_installer_asset(value: &Value) -> Option<(String, String)> {
             continue;
         };
         if name.eq_ignore_ascii_case(DEFAULT_INSTALLER_NAME) {
-            return Some((name.to_owned(), download_url.to_owned()));
+            return Some((name, download_url, asset));
         }
         if fallback.is_none() {
-            fallback = Some((name.to_owned(), download_url.to_owned()));
+            fallback = Some((name, download_url, asset));
         }
     }
     fallback
@@ -413,8 +434,13 @@ pub fn latest_release(json: &str, current: &str) -> Result<Option<UpdateInfo>, S
         .filter(|url| is_valid_https_url(url))
         .unwrap_or(RELEASES_PAGE);
     let mut info = UpdateInfo::new(tag.trim().trim_start_matches(['v', 'V']), url);
-    if let Some((name, download_url)) = find_installer_asset(&value) {
-        info = info.with_installer(name, download_url);
+    if let Some((name, download_url, asset)) = find_installer_asset(&value)
+        && let Some(sha256) = asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(parse_sha256_digest)
+    {
+        info = info.with_installer(name, download_url, sha256);
     }
     Ok(Some(info))
 }
@@ -454,12 +480,8 @@ pub fn latest_release_from_web_json(
     } else {
         RELEASES_PAGE.to_owned()
     };
-    let mut info = UpdateInfo::new(raw_tag.trim_start_matches(['v', 'V']), url);
-    let installer_url = format!("{base}/download/{raw_tag}/{DEFAULT_INSTALLER_NAME}");
-    if is_valid_https_url(&installer_url) {
-        info = info.with_installer(DEFAULT_INSTALLER_NAME, installer_url);
-    }
-    Ok(Some(info))
+    let version = raw_tag.trim_start_matches(['v', 'V']);
+    Ok(Some(UpdateInfo::new(version, url)))
 }
 
 /// Whether release tag `candidate` is a later version than `current`.
@@ -507,6 +529,13 @@ impl UpdateUi {
     fn notice(&self) -> Option<&UpdateInfo> {
         self.available.as_ref().filter(|_| !self.dismissed)
     }
+}
+
+enum InstallError {
+    /// The download or the launch failed; trying again may work.
+    Failed(String),
+    /// The downloaded file failed verification and was not run.
+    Rejected(String),
 }
 
 /// Marks the "up to date" / "couldn’t check" notifications so a new check replaces the old one.
@@ -614,7 +643,10 @@ impl AgnoPeriphApp {
         let Some(info) = self.updates.available.clone() else {
             return;
         };
-        let Some(installer_url) = info.installer_url().map(str::to_owned) else {
+        let (Some(installer_url), Some(sha256)) = (
+            info.installer_url().map(str::to_owned),
+            info.installer_sha256(),
+        ) else {
             self.open_update(info.url(), cx);
             return;
         };
@@ -627,8 +659,14 @@ impl AgnoPeriphApp {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    source.download_installer(&installer_url, &destination)?;
-                    system.launch_installer(&destination)
+                    source
+                        .download_installer(&installer_url, &destination)
+                        .map_err(InstallError::Failed)?;
+                    let _checked =
+                        verify_installer(&destination, &sha256).map_err(InstallError::Rejected)?;
+                    system
+                        .launch_installer(&destination)
+                        .map_err(InstallError::Failed)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_update_install(outcome, cx));
@@ -637,7 +675,11 @@ impl AgnoPeriphApp {
         cx.notify();
     }
 
-    fn finish_update_install(&mut self, outcome: Result<bool, String>, cx: &mut Context<Self>) {
+    fn finish_update_install(
+        &mut self,
+        outcome: Result<bool, InstallError>,
+        cx: &mut Context<Self>,
+    ) {
         self.updates.is_installing = false;
         match outcome {
             Ok(should_quit) => {
@@ -646,7 +688,22 @@ impl AgnoPeriphApp {
                 }
             }
             Err(err) => {
-                self.show_banner("Couldn’t install the update".to_owned(), format!("{err}."));
+                let message = match err {
+                    InstallError::Failed(err) => format!("{err}."),
+                    InstallError::Rejected(err) => {
+                        // The notice now offers the release page. A new check restores
+                        // in-app install.
+                        if let Some(info) = &mut self.updates.available {
+                            info.installer_name = None;
+                            info.installer_url = None;
+                            info.installer_sha256 = None;
+                        }
+                        format!(
+                            "It was not run: {err}. Use Download to get it from the release page."
+                        )
+                    }
+                };
+                self.show_banner("Couldn’t install the update".to_owned(), message);
             }
         }
         cx.notify();
@@ -723,8 +780,31 @@ pub(crate) fn render_notice(
 mod tests {
     use super::{
         RELEASES_BASE, RELEASES_PAGE, installer_download_path, is_newer, latest_release,
-        latest_release_from_web_json, verify_pe_executable,
+        latest_release_from_web_json, parse_sha256_digest, verify_installer, verify_pe_executable,
     };
+
+    /// SHA-256 of `abc` (FIPS 180-2 test vector).
+    const ABC_DIGEST: &str =
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn release_with_assets(assets: &str) -> String {
+        format!(r#"{{"tag_name": "v0.2.0", "assets": [{assets}]}}"#)
+    }
+
+    fn installer_asset(name: &str, digest_field: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "browser_download_url": "https://example.com/{name}"{digest_field}}}"#
+        )
+    }
+
+    fn scratch_file(name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agnoperiph-digest-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
 
     #[test]
     fn compares_dotted_versions_ignoring_the_v_prefix() {
@@ -782,7 +862,8 @@ mod tests {
                 },
                 {
                     "name": "AgnoPeriph-Setup-x64.exe",
-                    "browser_download_url": "https://github.com/D9theCoder/AgnoPeriph/releases/download/v0.1.0-42/AgnoPeriph-Setup-x64.exe"
+                    "browser_download_url": "https://github.com/D9theCoder/AgnoPeriph/releases/download/v0.1.0-42/AgnoPeriph-Setup-x64.exe",
+                    "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 }
             ]
         }"#;
@@ -795,6 +876,7 @@ mod tests {
                 "https://github.com/D9theCoder/AgnoPeriph/releases/download/v0.1.0-42/AgnoPeriph-Setup-x64.exe"
             )
         );
+        assert_eq!(release.installer_sha256(), parse_sha256_digest(ABC_DIGEST));
     }
 
     #[test]
@@ -805,11 +887,13 @@ mod tests {
             "assets": [
                 {
                     "name": "AgnoPeriph-Setup-x64.exe",
-                    "browser_download_url": "http://example.com/AgnoPeriph-Setup-x64.exe"
+                    "browser_download_url": "http://example.com/AgnoPeriph-Setup-x64.exe",
+                    "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 },
                 {
                     "name": "..\\evil.exe",
-                    "browser_download_url": "https://example.com/evil.exe"
+                    "browser_download_url": "https://example.com/evil.exe",
+                    "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 }
             ]
         }"#;
@@ -844,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn web_release_fallback_resolves_tag_and_installer_url() {
+    fn web_release_fallback_links_the_page_without_an_unverifiable_installer() {
         let json = r#"{"id":460312233,"tag_name":"v0.1.0-9","update_url":"/D9theCoder/AgnoPeriph/releases/tag/v0.1.0-9"}"#;
         let release = latest_release_from_web_json(json, "0.1.0.8", RELEASES_BASE)
             .unwrap()
@@ -854,13 +938,7 @@ mod tests {
             release.url(),
             "https://github.com/D9theCoder/AgnoPeriph/releases/tag/v0.1.0-9"
         );
-        assert_eq!(release.installer_name(), Some("AgnoPeriph-Setup-x64.exe"));
-        assert_eq!(
-            release.installer_url(),
-            Some(
-                "https://github.com/D9theCoder/AgnoPeriph/releases/download/v0.1.0-9/AgnoPeriph-Setup-x64.exe"
-            )
-        );
+        assert!(!release.has_installer());
         assert_eq!(
             latest_release_from_web_json(json, "0.1.0.9", RELEASES_BASE).unwrap(),
             None
@@ -891,6 +969,92 @@ mod tests {
         );
         assert!(!name.contains('/'));
         assert!(!name.contains('\\'));
+    }
+
+    #[test]
+    fn parses_only_well_formed_sha256_digests() {
+        let digest = parse_sha256_digest(ABC_DIGEST).unwrap();
+        assert_eq!(digest[..4], [0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(digest[31], 0xad);
+        let hex = &ABC_DIGEST["sha256:".len()..];
+        let upper = format!("sha256:{}", hex.to_uppercase());
+        assert_eq!(parse_sha256_digest(&upper), Some(digest));
+
+        for malformed in [
+            String::new(),
+            "sha256:".to_owned(),
+            hex.to_owned(),
+            format!("sha512:{hex}"),
+            format!("sha256:{}", &hex[..63]),
+            format!("sha256:{hex}0"),
+            format!("sha256:+{}", &hex[1..]),
+            format!("sha256:{}g", &hex[..63]),
+            format!("sha256:é{}", &hex[2..]),
+        ] {
+            assert_eq!(parse_sha256_digest(&malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_digest_offers_only_the_release_page() {
+        for digest_field in [
+            "",
+            r#", "digest": null"#,
+            r#", "digest": 7"#,
+            r#", "digest": """#,
+            r#", "digest": "sha256:abc""#,
+            r#", "digest": "md5:900150983cd24fb0d6963f7d28e17f72""#,
+        ] {
+            let json =
+                release_with_assets(&installer_asset("AgnoPeriph-Setup-x64.exe", digest_field));
+            let release = latest_release(&json, "0.1.0").unwrap().unwrap();
+            assert!(!release.has_installer(), "{digest_field}");
+            assert_eq!(release.installer_sha256(), None);
+            assert_eq!(release.url(), RELEASES_PAGE);
+        }
+    }
+
+    #[test]
+    fn another_executable_never_replaces_an_installer_without_a_digest() {
+        let digest_field = format!(r#", "digest": "{ABC_DIGEST}""#);
+        let json = release_with_assets(&format!(
+            "{},{}",
+            installer_asset("other-tool.exe", &digest_field),
+            installer_asset("AgnoPeriph-Setup-x64.exe", ""),
+        ));
+        let release = latest_release(&json, "0.1.0").unwrap().unwrap();
+        assert!(!release.has_installer());
+    }
+
+    #[test]
+    fn an_installer_matching_the_digest_is_kept() {
+        let path = scratch_file("good.exe", b"abc");
+        let expected = parse_sha256_digest(ABC_DIGEST).unwrap();
+        let checked = verify_installer(&path, &expected).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::fs::write(&path, b"swapped").is_err(),
+            "the checked file must stay unchanged until it is launched"
+        );
+        drop(checked);
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_modified_or_truncated_installer_is_rejected_and_deleted() {
+        let expected = parse_sha256_digest(ABC_DIGEST).unwrap();
+        for (name, contents) in [
+            ("modified.exe", &b"abd"[..]),
+            ("truncated.exe", &b"ab"[..]),
+            ("empty.exe", &b""[..]),
+            ("appended.exe", &b"abcd"[..]),
+        ] {
+            let path = scratch_file(name, contents);
+            let err = verify_installer(&path, &expected).unwrap_err();
+            assert!(err.contains("checksum"), "{name}: {err}");
+            assert!(!path.exists(), "{name} must not be left behind");
+        }
     }
 
     #[test]

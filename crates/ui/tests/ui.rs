@@ -1613,6 +1613,16 @@ struct FixedReleases {
     release: Option<agnoperiph::updates::UpdateInfo>,
     downloads: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
     download_error: Option<String>,
+    /// What a successful download writes to the destination.
+    payload: Vec<u8>,
+}
+
+/// SHA-256 of `abc`, the payload [`FixedReleases`] downloads by default.
+fn abc_sha256() -> [u8; 32] {
+    agnoperiph::updates::parse_sha256_digest(
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+    .unwrap()
 }
 
 impl FixedReleases {
@@ -1621,6 +1631,7 @@ impl FixedReleases {
             release,
             downloads: std::sync::Mutex::new(Vec::new()),
             download_error: None,
+            payload: b"abc".to_vec(),
         }
     }
 
@@ -1632,6 +1643,7 @@ impl FixedReleases {
             release,
             downloads: std::sync::Mutex::new(Vec::new()),
             download_error: Some(err.into()),
+            payload: Vec::new(),
         }
     }
 
@@ -1653,7 +1665,8 @@ impl agnoperiph::updates::ReleaseSource for FixedReleases {
         if let Some(err) = &self.download_error {
             return Err(err.clone());
         }
-        Ok(())
+        std::fs::create_dir_all(destination.parent().unwrap()).map_err(|err| err.to_string())?;
+        std::fs::write(destination, &self.payload).map_err(|err| err.to_string())
     }
 }
 
@@ -1753,8 +1766,11 @@ fn auto_update_downloads_and_launches_installer_when_asset_exists(cx: &mut TestA
     let release_url = "https://github.com/D9theCoder/AgnoPeriph/releases/tag/v9.9.9";
     let installer_url = "https://github.com/D9theCoder/AgnoPeriph/releases/download/v9.9.9/AgnoPeriph-Setup-x64.exe";
     let releases = Arc::new(FixedReleases::new(Some(
-        agnoperiph::updates::UpdateInfo::new("9.9.9", release_url)
-            .with_installer("AgnoPeriph-Setup-x64.exe", installer_url),
+        agnoperiph::updates::UpdateInfo::new("9.9.9", release_url).with_installer(
+            "AgnoPeriph-Setup-x64.exe",
+            installer_url,
+            abc_sha256(),
+        ),
     )));
     let options = AppOptions::default()
         .with_system(system.clone())
@@ -1776,6 +1792,56 @@ fn auto_update_downloads_and_launches_installer_when_asset_exists(cx: &mut TestA
         assert!(!app.is_installing_update());
         assert_eq!(app.banner(), None);
     });
+    let _ = std::fs::remove_file(&downloads[0].1);
+}
+
+#[gpui_kit::test]
+fn tampered_update_download_is_deleted_and_offers_the_release_page(cx: &mut TestAppContext) {
+    let system = Arc::new(RecordingSystem::new());
+    let release_url = "https://github.com/D9theCoder/AgnoPeriph/releases/tag/v9.9.8";
+    let mut releases = FixedReleases::new(Some(
+        agnoperiph::updates::UpdateInfo::new("9.9.8", release_url).with_installer(
+            "AgnoPeriph-Setup-x64.exe",
+            "https://github.com/D9theCoder/AgnoPeriph/releases/download/v9.9.8/AgnoPeriph-Setup-x64.exe",
+            abc_sha256(),
+        ),
+    ));
+    releases.payload = b"ab".to_vec();
+    let releases = Arc::new(releases);
+    let options = AppOptions::default()
+        .with_system(system.clone())
+        .with_update_check(true)
+        .with_release_source(releases.clone());
+    let (handle, app) = open_app_with(cx, MockPeripheralService::new(), options);
+    settle(cx, handle);
+
+    click(cx, handle, "update-download");
+    settle(cx, handle);
+
+    let downloads = releases.take_downloads();
+    assert_eq!(downloads.len(), 1);
+    assert!(
+        !downloads[0].1.exists(),
+        "the rejected installer is deleted"
+    );
+    assert_eq!(system.take_launched(), Vec::<std::path::PathBuf>::new());
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(!app.is_installing_update());
+        let banner = app
+            .banner()
+            .expect("a rejected installer must show a banner");
+        assert!(banner.message().contains("checksum"));
+        let update = app.update_available().expect("the update stays on offer");
+        assert!(!update.has_installer());
+    });
+
+    click(cx, handle, "update-download");
+    assert_eq!(system.take_opened(), [release_url.to_owned()]);
+    assert_eq!(
+        releases.take_downloads(),
+        Vec::<(String, std::path::PathBuf)>::new()
+    );
 }
 
 #[gpui_kit::test]
@@ -1790,6 +1856,7 @@ fn failed_update_download_shows_error_banner_without_launching(cx: &mut TestAppC
             .with_installer(
                 "AgnoPeriph-Setup-x64.exe",
                 "https://github.com/D9theCoder/AgnoPeriph/releases/download/v9.9.9/AgnoPeriph-Setup-x64.exe",
+                abc_sha256(),
             ),
         ),
         "network timeout",
