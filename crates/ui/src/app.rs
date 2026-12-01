@@ -77,7 +77,6 @@ impl Banner {
 struct RefreshReply {
     devices: CoreResult<Vec<DeviceSnapshot>>,
     unavailable: Vec<UnavailableDevice>,
-    packets: Vec<PacketTraceEntry>,
     dry_run: bool,
 }
 
@@ -88,7 +87,6 @@ impl RefreshReply {
         Self {
             devices,
             unavailable: service.unavailable_devices(),
-            packets: service.packet_log(),
             dry_run: service.is_dry_run(),
         }
     }
@@ -364,9 +362,6 @@ pub struct AgnoPeriphApp {
     packets: Vec<PacketTraceEntry>,
     formatted_packets: Arc<Vec<inspector_drawer::FormattedPacket>>,
     suppressed_packets: usize,
-    /// Highest packet sequence number explicitly cleared by the user; any older frames
-    /// arriving from an in-flight refresh or write are dropped.
-    cleared_through_sequence: u64,
     pub(crate) selected_key: KeyIndex,
     pub(crate) selected_keys: BTreeSet<KeyIndex>,
     /// Unsaved edits of the other devices, each kept until its device is shown again.
@@ -475,7 +470,6 @@ impl AgnoPeriphApp {
             packets: Vec::new(),
             formatted_packets: Arc::new(Vec::new()),
             suppressed_packets: 0,
-            cleared_through_sequence: 0,
             selected_key: KeyIndex::new(0),
             selected_keys: BTreeSet::new(),
             draft: DeviceDraft::default(),
@@ -553,7 +547,7 @@ impl AgnoPeriphApp {
     /// called again whenever the window is reopened.
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_handle = Some(window.window_handle());
-        self.refresh_packet_rows();
+        self.sync_packets();
         self.rebuild_controls(window, cx);
         self.sync_controls(window, cx);
         self.focus_handle.focus(window, cx);
@@ -568,7 +562,7 @@ impl AgnoPeriphApp {
         self.control_subscriptions.clear();
         self.controls = None;
         self.smooth_scroll.detach();
-        self.refresh_packet_rows();
+        self.sync_packets();
         self.is_changes_open = false;
         self.is_shortcuts_open = false;
         self.tester.clear_error();
@@ -757,8 +751,14 @@ impl AgnoPeriphApp {
         self.banner.as_ref()
     }
 
+    /// The frames the inspector shows; empty while it is not on screen.
     pub fn packets(&self) -> &[PacketTraceEntry] {
         &self.packets
+    }
+
+    /// The whole trace, read from the service for a report the user asked for.
+    pub(crate) fn recorded_packets(&self) -> Vec<PacketTraceEntry> {
+        self.service.packet_log()
     }
 
     pub(crate) fn formatted_packets(&self) -> &Arc<Vec<inspector_drawer::FormattedPacket>> {
@@ -827,26 +827,21 @@ impl AgnoPeriphApp {
         .detach();
     }
 
-    fn set_packets(&mut self, packets: Vec<PacketTraceEntry>) {
-        self.packets = packets
-            .into_iter()
-            .filter(|entry| entry.sequence > self.cleared_through_sequence)
-            .collect();
+    /// Copies the packet log only while the inspector is on screen: it is large, and most
+    /// runs never show it.
+    fn sync_packets(&mut self) {
+        let is_on_screen = self.show_dev_tools && self.is_inspector_open && self.has_window();
+        self.packets = if is_on_screen {
+            self.service.packet_log()
+        } else {
+            Vec::new()
+        };
         self.suppressed_packets = self
             .packets
             .iter()
             .filter(|p| p.outcome == PacketOutcome::DryRunSuppressed)
             .count();
-        self.refresh_packet_rows();
-    }
-
-    fn refresh_packet_rows(&mut self) {
-        self.formatted_packets =
-            if self.show_dev_tools && self.is_inspector_open && self.has_window() {
-                Arc::new(inspector_drawer::format_packets(&self.packets))
-            } else {
-                Arc::default()
-            };
+        self.formatted_packets = Arc::new(inspector_drawer::format_packets(&self.packets));
     }
 
     /// Clears panel-local edits (paired-key flow, lighting drag, macros). The unsaved
@@ -870,13 +865,12 @@ impl AgnoPeriphApp {
         let RefreshReply {
             devices,
             unavailable,
-            packets,
             dry_run,
         } = reply;
         self.is_loading = false;
         self.has_loaded = true;
         self.dry_run = dry_run;
-        self.set_packets(packets);
+        self.sync_packets();
         // A scan the user didn't ask for must not replace good data with an error.
         if keeps_work && devices.is_err() {
             self.pump_queue(cx);
@@ -1045,10 +1039,7 @@ impl AgnoPeriphApp {
         cx.spawn(async move |this, cx| {
             let device_for_reply = device.clone();
             let reply = cx
-                .background_spawn(async move {
-                    let (last, failure) = service.apply_batch(&device, changes);
-                    (last, failure, service.packet_log())
-                })
+                .background_spawn(async move { service.apply_batch(&device, changes) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.finish_job(&device_for_reply, &origin, reply, cx);
@@ -1062,16 +1053,12 @@ impl AgnoPeriphApp {
         &mut self,
         device: &DeviceId,
         origin: &JobOrigin,
-        (last, failure, packets): (
-            Option<DeviceSnapshot>,
-            Option<(usize, usize, ApplyError)>,
-            Vec<PacketTraceEntry>,
-        ),
+        (last, failure): (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>),
         cx: &mut Context<Self>,
     ) {
         self.in_flight = None;
         let has_failed = failure.is_some();
-        self.set_packets(packets);
+        self.sync_packets();
         if let Some(snapshot) = last {
             let needs_reconnect = snapshot
                 .warnings
@@ -1498,19 +1485,14 @@ impl AgnoPeriphApp {
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         self.is_inspector_open = !self.is_inspector_open;
-        self.refresh_packet_rows();
+        self.sync_packets();
         cx.notify();
     }
 
     pub fn clear_packets(&mut self, cx: &mut Context<Self>) {
-        if let Some(last) = self.packets.last() {
-            self.cleared_through_sequence = self.cleared_through_sequence.max(last.sequence);
-        }
-        self.packets.clear();
-        self.suppressed_packets = 0;
-        self.formatted_packets = Arc::new(Vec::new());
         // Clearing only touches the sink's internal log buffer, never the HID state mutex.
         self.service.clear_packet_log();
+        self.sync_packets();
         cx.notify();
     }
 

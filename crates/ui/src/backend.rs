@@ -364,7 +364,8 @@ pub trait PeripheralService: Send + Sync {
         (last, None)
     }
 
-    /// Returns the most recent traced HID frames, oldest first.
+    /// Returns a copy of the most recent traced HID frames, oldest first. The UI thread calls
+    /// this, so it must not wait for device I/O.
     fn packet_log(&self) -> Vec<PacketTraceEntry>;
 
     fn clear_packet_log(&self);

@@ -142,6 +142,23 @@ mod tests {
     }
 
     #[test]
+    fn bounded_sink_drops_the_oldest_frames() {
+        let sink = MemoryPacketSink::bounded(2);
+        for sequence in 1..=4 {
+            sink.record(PacketTraceEntry::new(
+                sequence,
+                "test",
+                ReportKind::Output,
+                PacketDirection::HostToDevice,
+                PacketOutcome::Transmitted,
+                vec![0],
+            ));
+        }
+        let kept: Vec<u64> = sink.snapshot().iter().map(|e| e.sequence).collect();
+        assert_eq!(kept, [3, 4]);
+    }
+
+    #[test]
     fn mock_transport_detects_mismatched_writes_and_handles_feature_reports() {
         let mut mock = MockHidTransport::new(sample_descriptor());
         mock.expect_write(ReportKind::Feature, vec![0x08, 0x04]);

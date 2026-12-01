@@ -81,7 +81,7 @@ pub(crate) fn build_diagnostic_report(app: &AgnoPeriphApp) -> String {
         }
     }
 
-    let packets = app.packets();
+    let packets = app.recorded_packets();
     let start = packets.len().saturating_sub(DIAGNOSTIC_TRACE_LIMIT);
     let slice = &packets[start..];
     let _ = writeln!(

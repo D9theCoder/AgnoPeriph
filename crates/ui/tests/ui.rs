@@ -2,6 +2,7 @@
 //! by real pointer events against deterministic peripheral services.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -311,6 +312,89 @@ fn packet_inspector_toggles_and_clears(cx: &mut TestAppContext) {
 
     click(cx, handle, "inspector-toggle");
     assert!(exists(cx, handle, "inspector-clear"));
+}
+
+/// Mock service that counts how often the app copies the packet log.
+struct CountingLogService {
+    inner: MockPeripheralService,
+    copies: Arc<AtomicUsize>,
+}
+
+impl PeripheralService for CountingLogService {
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
+    }
+
+    fn set_dry_run(&self, dry_run: bool) {
+        self.inner.set_dry_run(dry_run);
+    }
+
+    fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+        self.inner.refresh()
+    }
+
+    fn apply(
+        &self,
+        device: &DeviceId,
+        change: SettingChange,
+    ) -> Result<DeviceSnapshot, ApplyError> {
+        self.inner.apply(device, change)
+    }
+
+    fn packet_log(&self) -> Vec<PacketTraceEntry> {
+        self.copies.fetch_add(1, Ordering::Relaxed);
+        self.inner.packet_log()
+    }
+
+    fn clear_packet_log(&self) {
+        self.inner.clear_packet_log();
+    }
+}
+
+#[gpui_kit::test]
+fn without_dev_tools_the_packet_log_is_never_copied(cx: &mut TestAppContext) {
+    let copies = Arc::new(AtomicUsize::new(0));
+    let service = CountingLogService {
+        inner: MockPeripheralService::new(),
+        copies: copies.clone(),
+    };
+    let options = AppOptions::default().with_dev_tools(false);
+    let (handle, app) = open_app_with(cx, service, options);
+
+    click(cx, handle, ("profile", 2u64));
+    cx.update(|cx| app.update(cx, AgnoPeriphApp::refresh));
+    settle(cx, handle);
+
+    assert_eq!(copies.load(Ordering::Relaxed), 0);
+    cx.update(|cx| assert_eq!(app.read(cx).packets(), []));
+
+    // A bug report the user asks for still carries the recorded trace.
+    let report = cx.update(|cx| app.read(cx).diagnostic_report());
+    assert!(report.contains("Recent HID Packet Trace"));
+    assert!(!report.contains("(no HID packets recorded yet)"));
+}
+
+#[gpui_kit::test]
+fn opening_the_inspector_fetches_the_recent_history(cx: &mut TestAppContext) {
+    let copies = Arc::new(AtomicUsize::new(0));
+    let service = CountingLogService {
+        inner: MockPeripheralService::new(),
+        copies: copies.clone(),
+    };
+    let (handle, app) = open_app(cx, service);
+
+    click(cx, handle, "inspector-toggle");
+    let before = copies.load(Ordering::Relaxed);
+    click(cx, handle, ("profile", 2u64));
+    assert_eq!(copies.load(Ordering::Relaxed), before);
+    cx.update(|cx| assert_eq!(app.read(cx).packets(), []));
+
+    click(cx, handle, "inspector-toggle");
+    cx.update(|cx| {
+        let packets = app.read(cx).packets();
+        assert_eq!(packets.len(), 5, "the first scan and the hidden write");
+        assert_eq!(packets[4].outcome, PacketOutcome::DryRunSuppressed);
+    });
 }
 
 #[gpui_kit::test]

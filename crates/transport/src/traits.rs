@@ -1,5 +1,6 @@
 //! Core traits for HID transports, device enumeration, and packet trace sinks.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,10 +59,10 @@ impl PacketSink for NoOpPacketSink {
     fn record(&self, _entry: PacketTraceEntry) {}
 }
 
-/// Thread-safe in-memory ring/vector sink for unit tests and the GPUI live packet inspector.
+/// Thread-safe in-memory ring sink for unit tests and the GPUI live packet inspector.
 #[derive(Debug, Clone)]
 pub struct MemoryPacketSink {
-    entries: Arc<Mutex<Vec<PacketTraceEntry>>>,
+    entries: Arc<Mutex<VecDeque<PacketTraceEntry>>>,
     capacity: Option<usize>,
 }
 
@@ -75,7 +76,7 @@ impl MemoryPacketSink {
     /// Creates an unbounded trace buffer (ideal for deterministic unit tests).
     pub fn unbounded() -> Self {
         Self {
-            entries: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(VecDeque::new())),
             capacity: None,
         }
     }
@@ -83,14 +84,16 @@ impl MemoryPacketSink {
     /// Creates a bounded trace buffer retaining at most `max_entries` recent frames.
     pub fn bounded(max_entries: usize) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(Vec::with_capacity(max_entries))),
+            entries: Arc::new(Mutex::new(VecDeque::with_capacity(max_entries))),
             capacity: Some(max_entries.max(1)),
         }
     }
 
     /// Returns a cloned snapshot of all recorded trace entries.
     pub fn snapshot(&self) -> Vec<PacketTraceEntry> {
-        self.entries.lock().map_or_default(|guard| guard.clone())
+        self.entries
+            .lock()
+            .map_or_default(|guard| guard.iter().cloned().collect())
     }
 
     /// Clears all recorded entries.
@@ -104,13 +107,10 @@ impl MemoryPacketSink {
 impl PacketSink for MemoryPacketSink {
     fn record(&self, entry: PacketTraceEntry) {
         if let Ok(mut guard) = self.entries.lock() {
-            if let Some(cap) = self.capacity
-                && guard.len() >= cap
-            {
-                let overflow = guard.len() + 1 - cap;
-                guard.drain(0..overflow);
+            if self.capacity.is_some_and(|cap| guard.len() >= cap) {
+                guard.pop_front();
             }
-            guard.push(entry);
+            guard.push_back(entry);
         }
     }
 }
