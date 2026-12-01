@@ -40,6 +40,7 @@ use crate::game_profiles::{ActiveProcessWatcher, AppConfig, ConfigLoadError, Det
 use crate::key_tester::{KeyTesterView, TesterUi};
 use crate::smooth_scroll::{ScrollIds, SmoothScroll};
 use crate::system::{DetachedSystem, SystemIntegration};
+use crate::timing::{Span, TimingLog};
 use crate::tray_model::TrayChanged;
 use crate::updates::{GithubReleases, ReleaseSource, UpdateUi};
 use crate::widgets::{
@@ -154,6 +155,14 @@ pub(crate) struct PendingSwitchNotice {
     applied: Vec<(String, String)>,
 }
 
+/// Times one game change, from detection until every automatic switch has settled.
+#[derive(Debug)]
+struct SwitchTiming {
+    span: Span<'static>,
+    writes: usize,
+    failed: usize,
+}
+
 /// Top-level destination shown in the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -212,6 +221,7 @@ pub struct AppOptions {
     show_dev_tools: bool,
     check_updates: bool,
     releases: Arc<dyn ReleaseSource>,
+    timing: TimingLog,
 }
 
 impl std::fmt::Debug for AppOptions {
@@ -237,6 +247,7 @@ impl Default for AppOptions {
             show_dev_tools: true,
             check_updates: false,
             releases: Arc::new(GithubReleases::default()),
+            timing: TimingLog::default(),
         }
     }
 }
@@ -260,7 +271,14 @@ impl AppOptions {
             show_dev_tools: cfg!(debug_assertions),
             check_updates: true,
             releases: Arc::new(GithubReleases::default()),
+            timing: TimingLog::default(),
         }
+    }
+
+    /// Records how long automatic Game Profile switches take.
+    pub fn with_timing_log(mut self, log: TimingLog) -> Self {
+        self.timing = log;
+        self
     }
 
     pub fn with_dev_tools(mut self, enabled: bool) -> Self {
@@ -390,6 +408,8 @@ pub struct AgnoPeriphApp {
     /// Coalesced Windows notification waiting for all queued switches of one game change to settle.
     pub(crate) pending_switch_notice: Option<PendingSwitchNotice>,
     pub(crate) auto_switch_note: Option<SharedString>,
+    timing: TimingLog,
+    switch_timing: Option<SwitchTiming>,
     pub(crate) calibration: calibration::CalibrationUi,
     pub(crate) controls: Option<Controls>,
     pub(crate) window_handle: Option<AnyWindowHandle>,
@@ -487,6 +507,8 @@ impl AgnoPeriphApp {
             pending_targets: BTreeSet::new(),
             pending_switch_notice: None,
             auto_switch_note: None,
+            timing: options.timing,
+            switch_timing: None,
             calibration: calibration::CalibrationUi::default(),
             controls: None,
             window_handle: None,
@@ -1048,6 +1070,7 @@ impl AgnoPeriphApp {
         cx: &mut Context<Self>,
     ) {
         self.in_flight = None;
+        let has_failed = failure.is_some();
         self.set_packets(packets);
         if let Some(snapshot) = last {
             let needs_reconnect = snapshot
@@ -1083,6 +1106,11 @@ impl AgnoPeriphApp {
         {
             self.pending_targets.remove(device.as_str());
             self.maybe_flush_switch_notification(cx);
+            if let Some(timing) = self.switch_timing.as_mut() {
+                timing.writes += 1;
+                timing.failed += usize::from(has_failed);
+            }
+            self.finish_switch_timing();
         }
         self.request_sync(cx);
         self.pump_queue(cx);
@@ -1753,6 +1781,7 @@ impl AgnoPeriphApp {
             } else {
                 None
             };
+            self.start_switch_timing();
             changed = true;
         }
         if !self.config.auto_switch_enabled || self.is_loading {
@@ -1797,10 +1826,65 @@ impl AgnoPeriphApp {
             }
         }
         self.maybe_flush_switch_notification(cx);
+        self.finish_switch_timing();
         if changed {
             self.pump_queue(cx);
             cx.emit(TrayChanged);
             cx.notify();
+        }
+    }
+
+    fn start_switch_timing(&mut self) {
+        self.cancel_switch_timing();
+        if !self.config.auto_switch_enabled || !self.timing.is_enabled() {
+            return;
+        }
+        let mut span = self.timing.span("game_switch");
+        let game = self
+            .active_game
+            .as_deref()
+            .and_then(|id| self.config.game_profile(id))
+            .map_or("desktop", |p| p.name.as_str());
+        span.text("game", game);
+        span.field("dry_run", &self.dry_run);
+        self.switch_timing = Some(SwitchTiming {
+            span,
+            writes: 0,
+            failed: 0,
+        });
+    }
+
+    pub(crate) fn cancel_switch_timing(&mut self) {
+        if let Some(timing) = self.switch_timing.take() {
+            timing.span.cancel();
+        }
+    }
+
+    /// Writes the switch timing once no device still has a write queued, in flight or waiting
+    /// for its retry. Devices held back by unsaved edits are counted, not waited for.
+    fn finish_switch_timing(&mut self) {
+        if self.switch_timing.is_none() || self.is_loading || !self.pending_targets.is_empty() {
+            return;
+        }
+        let targets = match self.active_game.as_deref() {
+            Some(id) => self.config.game_profile(id).map(|p| &p.device_targets),
+            None => Some(&self.config.default_targets),
+        };
+        let mut deferred = 0_usize;
+        for id in self.devices.iter().map(DeviceSnapshot::id) {
+            let Some(slot) = targets.and_then(|t| t.get(id.as_str())) else {
+                continue;
+            };
+            if self.has_unsaved(id) {
+                deferred += 1;
+            } else if self.applied_targets.get(id.as_str()) != Some(slot) {
+                return;
+            }
+        }
+        if let Some(mut timing) = self.switch_timing.take() {
+            timing.span.field("writes", &timing.writes);
+            timing.span.field("failed", &timing.failed);
+            timing.span.field("deferred", &deferred);
         }
     }
 

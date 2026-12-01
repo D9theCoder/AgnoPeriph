@@ -43,6 +43,7 @@ pub mod shortcuts;
 pub mod sidebar;
 mod smooth_scroll;
 pub mod system;
+pub mod timing;
 pub mod tray_model;
 pub mod updates;
 mod widgets;

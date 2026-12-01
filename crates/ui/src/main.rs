@@ -2,6 +2,8 @@
 //!
 //! Pass `--mock` to run against emulated devices instead of real HID hardware, and
 //! `--minimized` to start in the notification area without opening the window.
+//! `--timing-log`, or the environment variable `AGNOPERIPH_TIMING=1`, records operation
+//! timings in `%APPDATA%\AgnoPeriph\timing.log`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -15,6 +17,7 @@ use std::sync::Arc;
 use agnoperiph::backend::{LiveHidService, MockPeripheralService, PeripheralService};
 use agnoperiph::game_profiles::AppConfig;
 use agnoperiph::system::{MINIMIZED_FLAG, WindowsSystem};
+use agnoperiph::timing::TimingLog;
 use agnoperiph::tray_model::{TrayChanged, TrayModel};
 use agnoperiph::{AgnoPeriphApp, AppOptions};
 use agnoperiph_core::DeviceId;
@@ -38,12 +41,20 @@ fn main() {
     let dev_tools = cfg!(debug_assertions) || args.iter().any(|arg| arg == "--dev-tools");
     let start_dry_run =
         cfg!(debug_assertions) || use_mock || args.iter().any(|arg| arg == "--dry-run");
+    let config_path = AppConfig::default_path();
+    // The variable covers starts that take no extra arguments, such as sign-in auto start.
+    let wants_timing = args.iter().any(|arg| arg == "--timing-log")
+        || std::env::var("AGNOPERIPH_TIMING").is_ok_and(|value| value == "1");
+    let timing = config_path
+        .as_deref()
+        .filter(|_| wants_timing)
+        .and_then(|path| TimingLog::file(&path.with_file_name("timing.log")).ok())
+        .unwrap_or_default();
     let service: Arc<dyn PeripheralService> = if use_mock {
         Arc::new(MockPeripheralService::new())
     } else {
-        Arc::new(LiveHidService::new_with_dry_run(start_dry_run))
+        Arc::new(LiveHidService::new_with_dry_run(start_dry_run).with_timing_log(timing.clone()))
     };
-    let config_path = AppConfig::default_path();
     let (config, config_error) = match AppConfig::load(config_path.as_deref()) {
         Ok(config) => (config, None),
         Err(err) => (AppConfig::default(), Some(err)),
@@ -64,7 +75,8 @@ fn main() {
         cx.set_quit_mode(QuitMode::Explicit);
         let options = AppOptions::live(system, config)
             .with_config_error(config_error)
-            .with_dev_tools(dev_tools);
+            .with_dev_tools(dev_tools)
+            .with_timing_log(timing);
         let app = cx.new(|cx| AgnoPeriphApp::with_options(service, options, cx));
         let shell = Rc::new(RefCell::new(Shell {
             app,

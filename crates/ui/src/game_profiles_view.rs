@@ -151,6 +151,7 @@ impl AgnoPeriphApp {
         self.auto_switch_retries.clear();
         self.auto_switch_note = None;
         self.pending_switch_notice = None;
+        self.cancel_switch_timing();
         if !enabled {
             self.active_game = None;
             cx.emit(crate::tray_model::TrayChanged);

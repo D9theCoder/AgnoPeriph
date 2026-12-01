@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use agnoperiph_core::{
     BatteryStatus, Brightness, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs,
@@ -37,6 +38,8 @@ use agnoperiph_transport::{
 };
 
 mod mock;
+
+use crate::timing::{FrameCounts, Millis, Span, TimingLog};
 
 pub use mock::{
     MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID,
@@ -469,6 +472,7 @@ pub trait PeripheralService: Send + Sync {
 struct SequencedSink {
     log: MemoryPacketSink,
     next: AtomicU64,
+    frames: FrameCounts,
 }
 
 impl SequencedSink {
@@ -476,6 +480,7 @@ impl SequencedSink {
         Self {
             log: MemoryPacketSink::bounded(PACKET_LOG_CAPACITY),
             next: AtomicU64::new(1),
+            frames: FrameCounts::default(),
         }
     }
 }
@@ -483,6 +488,7 @@ impl SequencedSink {
 impl PacketSink for SequencedSink {
     fn record(&self, mut entry: PacketTraceEntry) {
         entry.sequence = self.next.fetch_add(1, Ordering::Relaxed);
+        self.frames.observe(&entry);
         self.log.record(entry);
     }
 }
@@ -491,6 +497,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Displays only the variant name of a change, without its payload.
+struct ChangeKind<'a>(&'a SettingChange);
+
+impl fmt::Display for ChangeKind<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let debug = format!("{:?}", self.0);
+        f.write_str(
+            debug
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default(),
+        )
+    }
 }
 
 fn require<T>(value: Option<T>, capability: &'static str) -> CoreResult<T> {
@@ -1428,6 +1449,7 @@ pub struct LiveHidService {
     enumerator: Arc<dyn HidEnumerator>,
     state: Mutex<LiveState>,
     sink: Arc<SequencedSink>,
+    timing: TimingLog,
 }
 
 impl fmt::Debug for LiveHidService {
@@ -1472,7 +1494,24 @@ impl LiveHidService {
                 unavailable: Vec::new(),
             }),
             sink: Arc::new(SequencedSink::new()),
+            timing: TimingLog::default(),
         }
+    }
+
+    /// Records the duration and round trips of device operations in `log`.
+    pub fn with_timing_log(mut self, log: TimingLog) -> Self {
+        self.timing = log;
+        self
+    }
+
+    /// Times an operation that already holds the state lock, so that no other call's frames
+    /// are counted. `queued` is when it began waiting for that lock.
+    fn timed(&self, op: &'static str, queued: Instant, dry_run: bool) -> Span<'_> {
+        let waited = queued.elapsed();
+        let mut span = self.timing.span(op).with_frames(&self.sink.frames);
+        span.field("wait_ms", &Millis(waited));
+        span.field("dry_run", &dry_run);
+        span
     }
 
     /// Immediately enumerates and opens a fresh driver handle for `device_id` without sleeping.
@@ -1518,7 +1557,12 @@ impl LiveHidService {
         } else {
             &[0, 150, 350, 600]
         };
-        for &delay_ms in delays {
+        let mut span = self
+            .timing
+            .span("reopen_device")
+            .with_frames(&self.sink.frames);
+        span.field("usb_reset", &wait_for_usb_reset);
+        for (attempt, &delay_ms) in delays.iter().enumerate() {
             if delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
@@ -1527,12 +1571,17 @@ impl LiveHidService {
             };
             let snapshot = collect_snapshot(peripheral.as_mut());
             if !has_disconnect_warning(&snapshot) {
+                span.text("device", &snapshot.info.model_name);
+                span.field("attempts", &(attempt + 1));
+                span.field("ok", &true);
                 return Some(LiveDevice {
                     peripheral: Some(peripheral),
                     snapshot,
                 });
             }
         }
+        span.field("attempts", &delays.len());
+        span.field("ok", &false);
         None
     }
 
@@ -1643,7 +1692,9 @@ impl PeripheralService for LiveHidService {
     }
 
     fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+        let queued = Instant::now();
         let mut state = lock(&self.state);
+        let mut span = self.timed("refresh", queued, state.dry_run);
         state.devices.clear();
         state.attached.clear();
         state.unavailable.clear();
@@ -1708,6 +1759,8 @@ impl PeripheralService for LiveHidService {
             })
         });
         state.unavailable = unopened;
+        span.field("devices", &state.devices.len());
+        span.field("unavailable", &state.unavailable.len());
 
         Ok(state.devices.iter().map(|d| d.snapshot.clone()).collect())
     }
@@ -1780,13 +1833,17 @@ impl PeripheralService for LiveHidService {
         device: &DeviceId,
         change: SettingChange,
     ) -> Result<DeviceSnapshot, ApplyError> {
+        let queued = Instant::now();
         let mut state = lock(&self.state);
         let dry_run = state.dry_run;
+        let mut span = self.timed("apply", queued, dry_run);
+        span.field("change", &ChangeKind(&change));
         let target_ix = state
             .devices
             .iter()
             .position(|d| d.snapshot.info.id == *device)
             .ok_or_else(|| ApplyError::rejected(CoreError::DeviceNotFound(device.to_string())))?;
+        span.text("device", &state.devices[target_ix].snapshot.info.model_name);
 
         if let Err(err) = validate_change(&state.devices[target_ix].snapshot, &change) {
             return Err(ApplyError::rejected(err));
@@ -1940,8 +1997,11 @@ impl PeripheralService for LiveHidService {
         let is_pointer_only = changes
             .iter()
             .all(|change| matches!(change, SettingChange::Pointer(_)));
+        let queued = Instant::now();
         let mut state = lock(&self.state);
         let dry_run = state.dry_run;
+        let mut span = self.timed("apply_batch", queued, dry_run);
+        span.field("changes", &total);
         let Some(target_ix) = state
             .devices
             .iter()
@@ -1956,6 +2016,7 @@ impl PeripheralService for LiveHidService {
                 )),
             );
         };
+        span.text("device", &state.devices[target_ix].snapshot.info.model_name);
 
         let mut applied_any = false;
         let mut polling_rate_changed = false;
@@ -2611,9 +2672,22 @@ mod tests {
         push_rs7_snapshot(&mut live_transport, 150);
 
         let enumerator = Arc::new(ScriptedEnumerator::new(desc, vec![live_transport]));
-        let service = LiveHidService::with_enumerator_and_mode(enumerator, false);
+        let timing = TimingLog::in_memory();
+        let service = LiveHidService::with_enumerator_and_mode(enumerator, false)
+            .with_timing_log(timing.clone());
         let devices = service.refresh().unwrap();
         let id = devices[0].id().clone();
+        // A full log may have evicted frames, which would make the count below too low.
+        assert!(service.packet_log().len() < PACKET_LOG_CAPACITY);
+        let refresh_tx = service
+            .packet_log()
+            .iter()
+            .filter(|e| {
+                e.direction == PacketDirection::HostToDevice
+                    && e.outcome == PacketOutcome::Transmitted
+            })
+            .count();
+        assert!(refresh_tx > 0);
 
         let (snapshot, failure) = service.apply_batch(
             &id,
@@ -2638,6 +2712,18 @@ mod tests {
             snapshot.hall_effect.as_ref().unwrap().snapshot.keys[0].actuation,
             TravelHundredthsMm::from_hundredths(150)
         );
+
+        let lines = timing.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(" op=refresh "), "{}", lines[0]);
+        assert!(
+            lines[0].contains(&format!(" tx={refresh_tx} ")),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].contains(" op=apply_batch "), "{}", lines[1]);
+        assert!(lines[1].contains(" changes=3 "), "{}", lines[1]);
+        assert!(!lines[1].contains(" tx=0 "), "{}", lines[1]);
     }
 
     #[test]

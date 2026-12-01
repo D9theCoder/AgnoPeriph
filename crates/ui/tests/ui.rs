@@ -15,6 +15,7 @@ use agnoperiph::draft::ChangeId;
 use agnoperiph::game_profiles::{DetectedGame, GameSource};
 use agnoperiph::key_tester::{LIVE_POLL_INTERVAL, LIVE_RETRY_INTERVAL};
 use agnoperiph::quick_presets::QuickPreset;
+use agnoperiph::timing::TimingLog;
 use agnoperiph::{
     AgnoPeriphApp, AppOptions, KeyboardTab, Route, device_element_id, unavailable_element_id,
 };
@@ -1659,7 +1660,10 @@ impl agnoperiph::updates::ReleaseSource for FixedReleases {
 #[gpui_kit::test]
 fn game_profile_switch_sends_batched_windows_notification(cx: &mut TestAppContext) {
     let system = Arc::new(RecordingSystem::new());
-    let options = AppOptions::default().with_system(system.clone());
+    let timing = TimingLog::in_memory();
+    let options = AppOptions::default()
+        .with_system(system.clone())
+        .with_timing_log(timing.clone());
     let (handle, app) = open_app_with(cx, MockPeripheralService::new(), options);
 
     click(cx, handle, "nav-game-profiles");
@@ -1701,6 +1705,16 @@ fn game_profile_switch_sends_batched_windows_notification(cx: &mut TestAppContex
     app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
     settle(cx, handle);
     assert_eq!(system.take(), Vec::<(String, String)>::new());
+
+    // Each of the three game changes is timed once, with or without a notification.
+    let lines = timing.lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, game) in lines.iter().zip(["VALORANT", "desktop", "VALORANT"]) {
+        assert!(line.contains(" op=game_switch "), "{line}");
+        assert!(line.contains(&format!(" game=\"{game}\" ")), "{line}");
+        assert!(line.contains(" failed=0 deferred=0"), "{line}");
+        assert!(!line.contains(" writes=0 "), "{line}");
+    }
 }
 
 #[gpui_kit::test]
