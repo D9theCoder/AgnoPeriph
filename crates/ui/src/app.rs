@@ -551,6 +551,7 @@ impl AgnoPeriphApp {
         self.rebuild_controls(window, cx);
         self.sync_controls(window, cx);
         self.focus_handle.focus(window, cx);
+        self.watch_window_visibility(window, cx);
         self.tester.clear_error();
         self.update_live_polling(cx);
         cx.notify();

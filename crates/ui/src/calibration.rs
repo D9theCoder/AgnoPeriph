@@ -76,6 +76,7 @@ impl CalibrationModal {
                         },
                         cx,
                     );
+                    app.update_live_polling(cx);
                 }
             });
         });
@@ -192,6 +193,7 @@ impl CalibrationModal {
                 },
                 cx,
             );
+            app.update_live_polling(cx);
         });
         cx.notify();
     }

@@ -29,7 +29,7 @@ use agnoperiph_transport::{PacketOutcome, PacketTraceEntry};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AnyWindowHandle, AppContext, Bounds, ElementId, Entity, Pixels, Point, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    VisualTestContext, WindowBounds, WindowOptions, WindowVisibility, px, size,
 };
 
 /// W on the RS7 matrix (row 2, column 2): owned by the fixture's Rapid Switch pair (W + S).
@@ -2654,6 +2654,105 @@ fn live_key_tester_polls_only_while_visible(cx: &mut TestAppContext) {
     // Leaving the device stops it too.
     click(cx, handle, device_element_id(&DeviceId::new(MOCK_MOUSE_ID)));
     assert!(!polling(cx));
+
+    // So do the other screens, and coming back to the keyboard resumes it each time.
+    for screen in ["nav-game-profiles", "nav-settings"] {
+        click(cx, handle, device_element_id(&keyboard()));
+        assert!(polling(cx), "polling again before opening {screen}");
+        click(cx, handle, screen);
+        assert!(!polling(cx), "{screen} must stop polling");
+    }
+    click(cx, handle, device_element_id(&keyboard()));
+    assert!(polling(cx));
+
+    // Closing to the tray stops it until a window is attached again.
+    app.update(cx, AgnoPeriphApp::detach_window);
+    assert!(!polling(cx));
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.attach_window(window, cx));
+    })
+    .unwrap();
+    settle(cx, handle);
+    assert!(polling(cx));
+}
+
+#[gpui_kit::test]
+fn live_key_tester_pauses_while_minimized_but_not_while_unfocused(cx: &mut TestAppContext) {
+    let service = MockPeripheralService::new();
+    service.set_live_key_travel(
+        &keyboard(),
+        vec![KeyTravelSample::new(KeyIndex::new(KEY_E), travel(180))],
+    );
+    let (handle, app) = open_app(cx, service);
+    click(cx, handle, device_element_id(&keyboard()));
+    let polls = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).live_travel_polls());
+    let polling = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).is_live_polling());
+    let wait = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            cx.executor().advance_clock(LIVE_POLL_INTERVAL);
+            settle(cx, handle);
+        }
+    };
+
+    // Unfocused but on screen, as when watched from a second monitor: reads continue.
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, _| assert!(window.is_window_active()))
+        .unwrap();
+    VisualTestContext::from_window(handle, cx).deactivate_window();
+    settle(cx, handle);
+    cx.update_window(handle, |_, window, _| assert!(!window.is_window_active()))
+        .unwrap();
+    let unfocused = polls(cx);
+    wait(cx);
+    assert!(polling(cx));
+    assert!(polls(cx) > unfocused);
+
+    // Minimized: no reads at all.
+    cx.simulate_window_visibility_change(handle, WindowVisibility::Hidden);
+    settle(cx, handle);
+    assert!(!polling(cx));
+    let minimized = polls(cx);
+    wait(cx);
+    assert_eq!(polls(cx), minimized);
+
+    // Restoring resumes them.
+    cx.simulate_window_visibility_change(handle, WindowVisibility::Visible);
+    settle(cx, handle);
+    assert!(polling(cx));
+    wait(cx);
+    assert!(polls(cx) > minimized);
+}
+
+#[gpui_kit::test]
+fn live_key_tester_resumes_after_calibration(cx: &mut TestAppContext) {
+    let service = MockPeripheralService::new();
+    service.set_live_key_travel(
+        &keyboard(),
+        vec![KeyTravelSample::new(KeyIndex::new(KEY_E), travel(180))],
+    );
+    let (handle, app) = open_app(cx, service);
+    click(cx, handle, device_element_id(&keyboard()));
+    let polls = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).live_travel_polls());
+    let polling = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).is_live_polling());
+    let wait = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            cx.executor().advance_clock(LIVE_POLL_INTERVAL);
+            settle(cx, handle);
+        }
+    };
+
+    click(cx, handle, "open-calibration");
+    click(cx, handle, "calibration-start");
+    wait(cx);
+    assert!(!polling(cx), "calibration owns the keyboard");
+
+    click(cx, handle, "calibration-finish");
+    let finished = polls(cx);
+    wait(cx);
+    assert!(polling(cx));
+    assert!(polls(cx) > finished);
 }
 
 #[gpui_kit::test]

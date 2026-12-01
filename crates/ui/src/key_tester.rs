@@ -3,7 +3,8 @@
 //! unsaved edits, because it reads the same draft-applied values as the editors.
 //!
 //! Live readings are polled only while the Triggers tab of a keyboard that advertises
-//! live travel is showing and the window is open, so an idle app sends no HID traffic.
+//! live travel is showing in a window that is open and not minimized, so an idle app
+//! sends no HID traffic. An unfocused window keeps reading, for a second monitor.
 //! Rendering is isolated in [`KeyTesterView`] so native-refresh-rate animation frames
 //! (`window.request_animation_frame`) only re-render this column rather than the whole app.
 
@@ -268,6 +269,9 @@ pub(crate) struct TesterUi {
     /// Increments whenever polling starts or stops; replies from an older run are dropped.
     run: u64,
     poll: Option<Task<()>>,
+    /// The window is minimized or hidden, so nothing it draws can be seen.
+    is_window_hidden: bool,
+    window_visibility: Option<Subscription>,
 }
 
 impl std::fmt::Debug for TesterUi {
@@ -455,12 +459,33 @@ impl AgnoPeriphApp {
         self.tester.live_error.as_deref()
     }
 
+    /// Pauses live reads while `window` is minimized and resumes them on restore.
+    /// Losing focus alone changes nothing: the window is still on screen.
+    pub(crate) fn watch_window_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tester.is_window_hidden = !window.is_visible();
+        self.tester.window_visibility = Some(cx.observe_window_visibility(
+            window,
+            |this, visibility, _, cx| {
+                this.tester.is_window_hidden = !visibility.is_visible();
+                this.update_live_polling(cx);
+                cx.notify();
+            },
+        ));
+    }
+
     fn should_poll_live(&self) -> bool {
         self.route() == Route::Device
             && self.keyboard_tab() == KeyboardTab::Triggers
             && self.has_live_travel()
             && self.has_window()
+            && !self.tester.is_window_hidden
             && !self.is_calibrating()
+    }
+
+    /// Drops the poll task, so the next [`Self::update_live_polling`] can start a new one.
+    fn stop_live_polling(&mut self) {
+        self.tester.poll = None;
+        self.tester.run += 1;
     }
 
     /// Starts or stops the live poll so it runs exactly while [`Self::should_poll_live`].
@@ -469,18 +494,17 @@ impl AgnoPeriphApp {
         if wanted == self.tester.poll.is_some() {
             return;
         }
-        self.tester.run += 1;
         self.tester.last_read_elapsed = Duration::ZERO;
         if !wanted {
-            self.tester.poll = None;
+            self.stop_live_polling();
             return;
         }
+        self.tester.run += 1;
         self.tester.clear_error();
         let run = self.tester.run;
         self.tester.poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok(Some(delay)) = this.read_with(cx, |this, _| this.live_poll_delay(run))
-                else {
+                let Ok(Some(delay)) = this.update(cx, |this, _| this.live_poll_delay(run)) else {
                     break;
                 };
                 cx.background_executor().timer(delay).await;
@@ -517,8 +541,12 @@ impl AgnoPeriphApp {
         }));
     }
 
-    fn live_poll_delay(&self, run: u64) -> Option<Duration> {
-        if run != self.tester.run || !self.should_poll_live() {
+    fn live_poll_delay(&mut self, run: u64) -> Option<Duration> {
+        if run != self.tester.run {
+            return None;
+        }
+        if !self.should_poll_live() {
+            self.stop_live_polling();
             return None;
         }
         if self.tester.consecutive_errors > 0 {
@@ -534,8 +562,7 @@ impl AgnoPeriphApp {
             return PollAction::Stop;
         }
         if !self.should_poll_live() {
-            self.tester.poll = None;
-            self.tester.run += 1;
+            self.stop_live_polling();
             return PollAction::Stop;
         }
         // None while a write or refresh holds the device.
