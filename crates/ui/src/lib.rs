@@ -41,6 +41,7 @@ mod rgb_panel;
 mod settings_view;
 pub mod shortcuts;
 pub mod sidebar;
+pub mod single_instance;
 mod smooth_scroll;
 pub mod system;
 pub mod timing;

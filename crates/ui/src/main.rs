@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use agnoperiph::backend::{LiveHidService, MockPeripheralService, PeripheralService};
 use agnoperiph::game_profiles::AppConfig;
+use agnoperiph::single_instance::{self, Launch, PrimaryInstance};
 use agnoperiph::system::{MINIMIZED_FLAG, WindowsSystem};
 use agnoperiph::timing::TimingLog;
 use agnoperiph::tray_model::{TrayChanged, TrayModel};
@@ -41,6 +42,11 @@ fn main() {
     let dev_tools = cfg!(debug_assertions) || args.iter().any(|arg| arg == "--dev-tools");
     let start_dry_run =
         cfg!(debug_assertions) || use_mock || args.iter().any(|arg| arg == "--dry-run");
+    // Claimed before the config and the devices, so a second launch touches neither.
+    let instance_name = single_instance::instance_name(use_mock);
+    let Launch::Start(instance) = single_instance::claim(instance_name, start_minimized) else {
+        return;
+    };
     let config_path = AppConfig::default_path();
     // The variable covers starts that take no extra arguments, such as sign-in auto start.
     let wants_timing = args.iter().any(|arg| arg == "--timing-log")
@@ -89,9 +95,7 @@ fn main() {
         if !start_minimized || !has_tray {
             Shell::show(&shell, cx);
         }
-        if has_tray {
-            Shell::listen_to_tray(shell, cx);
-        }
+        Shell::listen(shell, instance, cx);
     });
 }
 
@@ -195,7 +199,8 @@ impl Shell {
         }
     }
 
-    fn listen_to_tray(shell: Rc<RefCell<Self>>, cx: &mut App) {
+    /// Handles the tray icon and later launches of the app, with or without a tray.
+    fn listen(shell: Rc<RefCell<Self>>, instance: Option<PrimaryInstance>, cx: &mut App) {
         let app = shell.borrow().app.clone();
         let weak_shell = Rc::downgrade(&shell);
         cx.subscribe(&app, move |_, _: &TrayChanged, cx| {
@@ -207,6 +212,12 @@ impl Shell {
         shell.borrow_mut().sync_tray(cx);
 
         let (sender, receiver) = async_channel::unbounded();
+        if let Some(instance) = instance {
+            let launch_sender = sender.clone();
+            single_instance::on_show_request(instance, move || {
+                launch_sender.try_send(TrayAction::Show).is_ok()
+            });
+        }
         let icon_sender = sender.clone();
         TrayIconEvent::set_event_handler(Some(move |event| {
             if matches!(

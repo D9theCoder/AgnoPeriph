@@ -126,6 +126,7 @@ dependencies = [
  "agnoperiph-driver-wlmouse",
  "agnoperiph-driver-wooting",
  "agnoperiph-transport",
+ "agnoperiph-winsys",
  "anyhow",
  "async-channel",
  "gpui-fast-wgpu",
@@ -305,6 +306,13 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "agnoperiph-winsys"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

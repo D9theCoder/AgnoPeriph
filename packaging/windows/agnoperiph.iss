@@ -54,7 +54,8 @@ Name: "{autodesktop}\AgnoPeriph"; Filename: "{app}\agnoperiph.exe"; Tasks: deskt
 
 [Run]
 Filename: "{app}\agnoperiph.exe"; Description: "{cm:LaunchProgram,AgnoPeriph}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\agnoperiph.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
+; runasoriginaluser: an elevated app would stop later, unelevated launches from reaching it.
+Filename: "{app}\agnoperiph.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: ShouldRelaunchAfterSilentUpdate
 
 [Code]
 function ShouldRelaunchAfterSilentUpdate: Boolean;

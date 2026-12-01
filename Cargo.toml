@@ -14,6 +14,7 @@ members = [
     "crates/drivers/driver-endgame-gear",
     "crates/drivers/driver-wooting",
     "crates/drivers/driver-via",
+    "crates/winsys",
     "crates/cli",
     "crates/ui",
 ]
@@ -38,6 +39,7 @@ agnoperiph-driver-via = { path = "crates/drivers/driver-via" }
 agnoperiph-driver-wlmouse = { path = "crates/drivers/driver-wlmouse" }
 agnoperiph-driver-wooting = { path = "crates/drivers/driver-wooting" }
 agnoperiph-transport = { path = "crates/transport" }
+agnoperiph-winsys = { path = "crates/winsys" }
 
 anyhow = "1.0.105"
 gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
@@ -53,6 +55,7 @@ tauri-winrt-notification = "0.8.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tray-icon = "0.26.1"
+windows-sys = "0.61.2"
 winreg = "0.55.0"
 
 [workspace.lints.rust]
