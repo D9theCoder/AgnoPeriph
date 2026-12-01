@@ -141,6 +141,9 @@ impl DeviceWarning {
     }
 }
 
+/// Capability name of the warning left by a full read that couldn't run.
+const UNREAD: &str = "Settings";
+
 /// Failure returned by [`PeripheralService::apply`], distinguishing pre-send validation errors
 /// from mid-flight transport errors and carrying a best-effort live re-read when available.
 #[derive(Debug)]
@@ -190,11 +193,65 @@ pub struct DeviceSnapshot {
     /// `true` when values include dry-run edits that were validated and logged but never
     /// written to the device. Cleared by the next refresh.
     pub is_preview: bool,
+    /// `true` from identification until the full read finishes. Settings that are missing
+    /// or left over from an earlier read must not be acted on, and nothing may be written.
+    pub is_loading: bool,
 }
 
 impl DeviceSnapshot {
     pub fn id(&self) -> &DeviceId {
         &self.info.id
+    }
+
+    /// A device that is identified but not read yet.
+    pub(crate) fn identified(info: DeviceInfo, capabilities: Capabilities) -> Self {
+        Self {
+            info,
+            capabilities,
+            pointer: None,
+            hall_effect: None,
+            rgb: None,
+            battery: None,
+            profiles: None,
+            keymap: None,
+            macros: None,
+            keyboard_config: None,
+            warnings: Vec::new(),
+            is_preview: false,
+            is_loading: true,
+        }
+    }
+
+    /// Ends loading for a device whose full read couldn't run: no settings, one warning.
+    pub(crate) fn failed_to_load(&self, message: impl Into<String>) -> Self {
+        let mut failed = Self::identified(self.info.clone(), self.capabilities);
+        failed.is_loading = false;
+        failed.warnings = vec![DeviceWarning::new(UNREAD, message)];
+        failed
+    }
+
+    /// The warning of a full read that couldn't run at all.
+    pub(crate) fn failed_read(&self) -> Option<&DeviceWarning> {
+        self.warnings.iter().find(|w| w.capability == UNREAD)
+    }
+
+    /// Whether settings are missing because the device is loading, was lost mid-read or
+    /// couldn't be read at all. Unsaved edits must not be compared against such a snapshot.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.is_loading || self.failed_read().is_some() || has_disconnect_warning(self)
+    }
+
+    /// Whether enough was read to work out a preset switch, or to save a software preset.
+    /// Without it a switch would write nothing, or save an empty preset over a good one.
+    pub(crate) fn has_preset_data(&self) -> bool {
+        if self.is_loading {
+            return false;
+        }
+        if self.profiles.is_some() {
+            return true;
+        }
+        !self.capabilities.has_profiles()
+            && (!self.capabilities.has_hall_effect() || self.hall_effect.is_some())
     }
 }
 
@@ -316,6 +373,21 @@ pub trait PeripheralService: Send + Sync {
 
     /// Re-enumerates devices and reads their current state with readonly queries.
     fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>>;
+
+    /// Like [`Self::refresh`], but returns once the devices are identified, which may be
+    /// before they are read: such a snapshot has [`DeviceSnapshot::is_loading`] set and is
+    /// completed by [`Self::load_device`]. `found` is called for each device as soon as it
+    /// is identified, ahead of the full list. By default this is a whole refresh.
+    fn identify(&self, found: &mut dyn FnMut(&DeviceSnapshot)) -> CoreResult<Vec<DeviceSnapshot>> {
+        let _ = found;
+        self.refresh()
+    }
+
+    /// Reads everything from a device [`Self::identify`] returned as loading. Devices may be
+    /// read in parallel. `Ok(None)` means the read can't run yet; ask again shortly.
+    fn load_device(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        Err(CoreError::DeviceNotFound(device.to_string()))
+    }
 
     /// Recognized peripherals the last [`Self::refresh`] could not open.
     fn unavailable_devices(&self) -> Vec<UnavailableDevice> {
@@ -684,6 +756,12 @@ fn check_key_exclusive(
 /// from ever showing values the device would reject.
 #[allow(clippy::too_many_lines)]
 pub fn validate_change(snapshot: &DeviceSnapshot, change: &SettingChange) -> CoreResult<()> {
+    if snapshot.is_loading {
+        return Err(CoreError::Validation(format!(
+            "{} is still loading",
+            snapshot.info.model_name
+        )));
+    }
     match change {
         SettingChange::Pointer(change) => {
             let pointer = require(snapshot.pointer.as_ref(), "pointer")?;
@@ -1223,6 +1301,7 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
         keyboard_config,
         warnings,
         is_preview: false,
+        is_loading: false,
     }
 }
 
@@ -1499,8 +1578,10 @@ struct Unopened {
 ///
 /// Locks are taken in this order only, and never two device locks at once:
 ///
-/// 1. `bus`: shared by work on one device, exclusive while [`refresh`](Self::refresh) or a
-///    dry-run change replaces the handles.
+/// 1. `bus`: shared by work on one device, exclusive while
+///    [`identify`](PeripheralService::identify) or a dry-run change replaces the handles.
+///    The full reads that follow ([`load_device`](PeripheralService::load_device)) are
+///    ordinary work on one device, so they run in parallel and a newer refresh waits for them.
 /// 2. One device's own lock, held for as long as that device is being talked to.
 /// 3. `state`: the device map. Only held to look up or replace entries, never during HID
 ///    I/O, enumeration or a sleep.
@@ -1766,7 +1847,11 @@ impl LiveHidService {
         let (slot, dry_run) = self.lookup(device)?;
         let mut guard = lock(&slot);
         let target = &mut *guard;
-        if target.snapshot.is_preview {
+        // A device that was never read has nothing to compare against until a refresh.
+        if target.snapshot.is_preview
+            || target.snapshot.is_loading
+            || target.snapshot.failed_read().is_some()
+        {
             return Ok(None);
         }
         if target.peripheral.is_none() {
@@ -1919,6 +2004,14 @@ impl PeripheralService for LiveHidService {
     }
 
     fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+        Ok(self
+            .identify(&mut |_| {})?
+            .into_iter()
+            .map(|found| self.load_device(found.id()).ok().flatten().unwrap_or(found))
+            .collect())
+    }
+
+    fn identify(&self, found: &mut dyn FnMut(&DeviceSnapshot)) -> CoreResult<Vec<DeviceSnapshot>> {
         let queued = Instant::now();
         let _bus = self.claim_bus();
         let (closed, dry_run) = {
@@ -1967,7 +2060,7 @@ impl PeripheralService for LiveHidService {
                     .map_err(|err| is_temporary_open_failure(&err, matched.specificity)),
                 Err(_) => Err(true),
             };
-            let mut peripheral = match opened {
+            let peripheral = match opened {
                 Ok(peripheral) => peripheral,
                 Err(false) => continue,
                 Err(true) => {
@@ -1991,7 +2084,9 @@ impl PeripheralService for LiveHidService {
                 continue;
             }
             lock(&self.last_paths).insert(id, descriptor.path.clone());
-            let snapshot = collect_snapshot(peripheral.as_mut());
+            let snapshot =
+                DeviceSnapshot::identified(peripheral.info().clone(), peripheral.capabilities());
+            found(&snapshot);
             devices.push(LiveDevice {
                 peripheral: Some(peripheral),
                 snapshot,
@@ -2019,6 +2114,35 @@ impl PeripheralService for LiveHidService {
             .map(|d| (d.snapshot.info.id.clone(), Arc::new(Mutex::new(d))))
             .collect();
         Ok(snapshots)
+    }
+
+    fn load_device(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        let queued = Instant::now();
+        let _bus = self.share_bus();
+        let (slot, dry_run) = self.lookup(device)?;
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
+        // Already read: reading again would replace a dry-run preview.
+        if !target.snapshot.is_loading {
+            return Ok(Some(target.snapshot.clone()));
+        }
+        let sink = Arc::clone(&target.sink);
+        let mut span = self.timed("load_device", &sink.frames, queued, dry_run);
+        span.text("device", &target.snapshot.info.model_name);
+
+        if target.peripheral.is_none() {
+            target.peripheral = self.open_matching_peripheral(target, dry_run);
+        }
+        let snapshot = match target.peripheral.as_deref_mut() {
+            Some(peripheral) => collect_snapshot(peripheral),
+            None => target
+                .snapshot
+                .failed_to_load(CoreError::NotConnected(device.to_string()).to_string()),
+        };
+        // A handle lost mid-read is kept: the next operation sees its error and reopens it.
+        span.field("warnings", &snapshot.warnings.len());
+        target.snapshot = snapshot.clone();
+        Ok(Some(snapshot))
     }
 
     fn unavailable_devices(&self) -> Vec<UnavailableDevice> {
@@ -2877,16 +3001,19 @@ mod tests {
         );
 
         let lines = timing.lines();
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[0].contains(" op=refresh "), "{}", lines[0]);
+        // The three open queries identify the keyboard; the rest are its full read.
+        assert!(lines[0].contains(" tx=3 "), "{}", lines[0]);
+        assert!(lines[1].contains(" op=load_device "), "{}", lines[1]);
         assert!(
-            lines[0].contains(&format!(" tx={refresh_tx} ")),
+            lines[1].contains(&format!(" tx={} ", refresh_tx - 3)),
             "{}",
-            lines[0]
+            lines[1]
         );
-        assert!(lines[1].contains(" op=apply_batch "), "{}", lines[1]);
-        assert!(lines[1].contains(" changes=3 "), "{}", lines[1]);
-        assert!(!lines[1].contains(" tx=0 "), "{}", lines[1]);
+        assert!(lines[2].contains(" op=apply_batch "), "{}", lines[2]);
+        assert!(lines[2].contains(" changes=3 "), "{}", lines[2]);
+        assert!(!lines[2].contains(" tx=0 "), "{}", lines[2]);
     }
 
     /// The two replies of one RS7 lighting read.
@@ -3905,6 +4032,130 @@ mod tests {
             drop(release);
 
             assert_eq!(listing.join().unwrap().unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn identify_publishes_the_device_before_any_of_its_settings_are_read() {
+        let desc = rs7_descriptor();
+        let mut mock = MockHidTransport::new(desc.clone());
+        push_rs7_open(&mut mock);
+        push_rs7_snapshot(&mut mock, 120);
+        let enumerator = Arc::new(ScriptedEnumerator::new(desc, vec![mock]));
+        let service = LiveHidService::with_enumerator_and_mode(enumerator, false);
+        let sent = || {
+            service
+                .packet_log()
+                .iter()
+                .filter(|e| e.direction == PacketDirection::HostToDevice)
+                .count()
+        };
+
+        let mut published = Vec::new();
+        let devices = service
+            .identify(&mut |found| published.push(found.clone()))
+            .unwrap();
+
+        assert_eq!(published, devices);
+        assert!(devices[0].is_loading);
+        assert!(devices[0].capabilities.has_hall_effect());
+        assert!(devices[0].hall_effect.is_none() && devices[0].keymap.is_none());
+        let identification = sent();
+        assert_eq!(identification, 3, "only the open queries so far");
+
+        // Nothing is written to, or synced from, a device that hasn't been read.
+        let id = devices[0].id().clone();
+        let change = SettingChange::Actuation {
+            target: ActuationTarget::AllKeys,
+            point: TravelHundredthsMm::from_hundredths(150),
+        };
+        let refused = service.apply(&id, change.clone()).unwrap_err();
+        assert!(refused.rejected_before_send, "{}", refused.error);
+        let (_, failure) = service.apply_batch(&id, vec![change.clone(), change]);
+        assert!(failure.expect("refused").2.rejected_before_send);
+        assert!(service.sync_hardware_state(&id).unwrap().is_none());
+        assert_eq!(sent(), identification);
+
+        let loaded = service.load_device(&id).unwrap().unwrap();
+        assert!(!loaded.is_loading);
+        assert_eq!(loaded.warnings, []);
+        assert!(loaded.hall_effect.is_some() && loaded.keymap.is_some());
+        // A second request answers from what was read.
+        let total = sent();
+        assert_eq!(service.load_device(&id).unwrap().unwrap(), loaded);
+        assert_eq!(sent(), total);
+    }
+
+    #[test]
+    fn a_device_lost_during_its_full_read_ends_loaded_with_warnings() {
+        let desc = rs7_descriptor();
+        let mut mock = MockHidTransport::new(desc.clone());
+        push_rs7_open(&mut mock);
+        let lost: Box<dyn HidTransport> = Box::new(DisconnectAfterOpenTransport {
+            inner: mock,
+            remaining_ok_writes: 3,
+        });
+        let enumerator = Arc::new(BoxedScriptedEnumerator {
+            descriptor: desc,
+            transports: Mutex::new(VecDeque::from([Some(lost)])),
+        });
+        let service = LiveHidService::with_enumerator_and_mode(enumerator, false);
+        let id = service.identify(&mut |_| {}).unwrap()[0].id().clone();
+
+        let loaded = service.load_device(&id).unwrap().unwrap();
+
+        assert!(!loaded.is_loading);
+        assert!(has_disconnect_warning(&loaded), "{:?}", loaded.warnings);
+        assert!(loaded.is_partial() && !loaded.has_preset_data());
+    }
+
+    #[test]
+    fn a_silent_full_read_does_not_delay_another_devices() {
+        let (stall, has_stalled, release) = Stall::new();
+        let first = lamzu_descriptor();
+        let second = other_lamzu_descriptor();
+        let mut quiet = MockHidTransport::new(first.clone());
+        push_lamzu_reply(&mut quiet, atlantis::Command::ReadFirmwareVersion, &[2, 0]);
+        let is_broken = Arc::new(AtomicBool::new(false));
+        let broken = BrokenTransport {
+            inner: quiet,
+            is_broken: Arc::clone(&is_broken),
+            stall: Some(Arc::clone(&stall)),
+        };
+        let mut healthy = MockHidTransport::new(second.clone());
+        push_lamzu_reply(
+            &mut healthy,
+            atlantis::Command::ReadFirmwareVersion,
+            &[2, 0],
+        );
+        push_lamzu_full_read(&mut healthy, 0, 0);
+        let ports: Vec<Port> = vec![
+            (first, Some(Box::new(broken))),
+            (second, Some(Box::new(healthy))),
+        ];
+        let enumerator = Arc::new(PortEnumerator {
+            ports: Mutex::new(ports),
+            opened: Mutex::default(),
+        });
+        let service = LiveHidService::with_enumerator_and_mode(enumerator, false);
+        let devices = service.identify(&mut |_| {}).unwrap();
+        is_broken.store(true, Ordering::SeqCst);
+
+        std::thread::scope(|scope| {
+            let silent = scope.spawn(|| service.load_device(devices[0].id()));
+            has_stalled
+                .recv_timeout(STALL_LIMIT)
+                .expect("the first mouse is being read");
+
+            let loaded = service.load_device(devices[1].id()).unwrap().unwrap();
+
+            assert!(
+                !stall.has_timed_out(),
+                "the read waited for the silent mouse"
+            );
+            assert!(!loaded.is_loading && loaded.pointer.is_some());
+            drop(release);
+            assert!(!silent.join().unwrap().unwrap().unwrap().is_loading);
         });
     }
 

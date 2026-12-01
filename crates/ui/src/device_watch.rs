@@ -66,9 +66,14 @@ impl AgnoPeriphApp {
         })
     }
 
+    /// A rescan would restart the full reads still running, so it waits for them.
+    fn can_check_devices(&self) -> bool {
+        self.is_idle() && !self.has_loading_devices()
+    }
+
     /// A key held on the tester counts as use; an idle tester doesn't, so devices are
     /// still detected while its tab is open.
-    fn can_check_devices(&self) -> bool {
+    fn is_idle(&self) -> bool {
         let is_testing_a_key = self.is_live_polling() && self.tester_depth() > 0;
         self.has_loaded()
             && !self.is_loading()
@@ -129,13 +134,13 @@ impl AgnoPeriphApp {
 
     /// Reads every battery, updating the levels in place.
     pub fn poll_batteries_now(&mut self, cx: &mut Context<Self>) {
-        if self.watch.is_reading_batteries || !self.can_check_devices() {
+        if self.watch.is_reading_batteries || !self.is_idle() {
             return;
         }
         let targets: Vec<DeviceId> = self
             .devices()
             .iter()
-            .filter(|d| d.capabilities.has_battery())
+            .filter(|d| d.capabilities.has_battery() && !d.is_loading)
             .map(|d| d.id().clone())
             .collect();
         if targets.is_empty() {

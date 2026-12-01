@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agnoperiph::app::LOAD_RETRY_INTERVAL;
 use agnoperiph::backend::{
     ApplyError, DeviceSnapshot, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID,
     MOCK_VIA_ID, MOCK_WOOTING_ID, MockPeripheralService, PeripheralService, PointerChange,
@@ -1804,7 +1805,11 @@ fn game_profile_switch_sends_batched_windows_notification(cx: &mut TestAppContex
     assert_eq!(system.take(), Vec::<(String, String)>::new());
 
     // Each of the three game changes is timed once, with or without a notification.
-    let lines = timing.lines();
+    let lines: Vec<String> = timing
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(" op=game_switch "))
+        .collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
     for (line, game) in lines.iter().zip(["VALORANT", "desktop", "VALORANT"]) {
         assert!(line.contains(" op=game_switch "), "{line}");
@@ -3705,6 +3710,392 @@ fn copy_diagnostics_writes_device_state_error_and_hid_trace_to_clipboard(cx: &mu
     assert!(copied.contains("### Recent HID Packet Trace"));
     assert!(copied.contains("TX OUTPUT"));
     assert!(!copied.contains("SN-"));
+}
+
+// ---- Progressive loading -------------------------------------------------------------
+
+/// A mock whose listed devices stay loading until released.
+fn held_mock(devices: &[DeviceId]) -> Arc<MockPeripheralService> {
+    let service = Arc::new(MockPeripheralService::new());
+    for device in devices {
+        service.hold_details(device);
+    }
+    service
+}
+
+/// Lets a held read finish and waits for the app to ask for it again.
+fn finish_reads(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    service: &MockPeripheralService,
+    devices: &[DeviceId],
+) {
+    for device in devices {
+        service.release_details(device);
+    }
+    cx.executor().advance_clock(LOAD_RETRY_INTERVAL);
+    settle(cx, handle);
+}
+
+fn is_device_loading(
+    cx: &mut TestAppContext,
+    app: &Entity<AgnoPeriphApp>,
+    device: &DeviceId,
+) -> bool {
+    cx.update(|cx| app.read(cx).is_device_loading(device))
+}
+
+fn timing_count(timing: &TimingLog, op: &str) -> usize {
+    let marker = format!(" op={op} ");
+    timing
+        .lines()
+        .iter()
+        .filter(|line| line.contains(&marker))
+        .count()
+}
+
+#[gpui_kit::test]
+fn the_device_list_appears_before_the_full_reads_finish(cx: &mut TestAppContext) {
+    let service = held_mock(&[mouse(), keyboard()]);
+    service.set_unavailable(vec![UnavailableDevice::new(
+        "1532-00c0",
+        "Razer Viper V3 Pro",
+        ConnectionKind::WirelessDongle24Ghz,
+    )]);
+    let timing = TimingLog::in_memory();
+    let options = AppOptions::default().with_timing_log(timing.clone());
+    let (handle, app) = open_shared_app(cx, service.clone(), options);
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.devices().len(), 2);
+        assert!(app.devices().iter().all(|d| d.is_loading));
+        assert!(!app.is_loading(), "identification is over");
+        assert_eq!(app.selected_device_id(), Some(&mouse()));
+        assert_eq!(app.unavailable_devices().len(), 1);
+        assert_eq!(app.current_slot(&mouse()), None);
+        assert!(app.tray_model().devices.iter().all(|d| d.slots.is_empty()));
+    });
+    assert!(exists(cx, handle, device_element_id(&keyboard())));
+    assert!(exists(cx, handle, "device-loading"));
+    assert!(!exists(cx, handle, ("polling-rate", 1000u64)));
+    assert!(!exists(cx, handle, ("profile", 0u64)));
+    assert_eq!(timing_count(&timing, "first_device"), 1);
+    assert_eq!(timing_count(&timing, "full_snapshot"), 0);
+
+    // A device that has been read is usable while the other is still loading.
+    finish_reads(cx, handle, &service, &[mouse()]);
+    assert!(!is_device_loading(cx, &app, &mouse()));
+    assert!(is_device_loading(cx, &app, &keyboard()));
+    click(cx, handle, ("polling-rate", 500u64));
+    apply(cx, handle);
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.banner(), None);
+        let pointer = app.selected_device().unwrap().pointer.as_ref().unwrap();
+        assert_eq!(pointer.snapshot.polling_rate, PollingRateHz::Hz500);
+    });
+
+    // Its battery is still polled.
+    service.set_battery(
+        &mouse(),
+        BatteryStatus::new(Some(42), None, ChargingState::Discharging, true),
+    );
+    app.update(cx, AgnoPeriphApp::poll_batteries_now);
+    settle(cx, handle);
+    cx.update(|cx| {
+        let battery = app.read(cx).device(&mouse()).unwrap().battery;
+        assert_eq!(battery.and_then(|b| b.percentage), Some(42));
+    });
+    assert_eq!(timing_count(&timing, "full_snapshot"), 0);
+
+    finish_reads(cx, handle, &service, &[keyboard()]);
+    assert!(!cx.update(|cx| app.read(cx).has_loading_devices()));
+    assert_eq!(timing_count(&timing, "first_device"), 1);
+    assert_eq!(timing_count(&timing, "full_snapshot"), 1);
+}
+
+#[gpui_kit::test]
+fn a_game_switch_waits_for_a_device_that_is_still_loading(cx: &mut TestAppContext) {
+    use agnoperiph::game_profiles::{AppConfig, GameProfile};
+
+    let service = held_mock(&[keyboard()]);
+    let system = Arc::new(RecordingSystem::new());
+    let mut config = AppConfig::default();
+    let mut game = GameProfile::new("cs2", "CS2", "cs2.exe", r"C:\Games\cs2.exe");
+    game.device_targets.insert(mouse().as_str().to_owned(), 1);
+    game.device_targets
+        .insert(keyboard().as_str().to_owned(), 1);
+    config.upsert_game_profile(game);
+    let options = AppOptions::default()
+        .with_config(config)
+        .with_system(system.clone());
+    let (handle, app) = open_shared_app(cx, service.clone(), options);
+
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+    for _ in 0..2 {
+        app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+        settle(cx, handle);
+    }
+    assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(!app.has_pending_writes());
+        assert!(
+            !app.config()
+                .software_profiles
+                .contains_key(keyboard().as_str()),
+            "no preset is made up for a keyboard that hasn't been read"
+        );
+    });
+    // The one notification waits for the keyboard too.
+    assert_eq!(system.take(), Vec::<(String, String)>::new());
+
+    finish_reads(cx, handle, &service, &[keyboard()]);
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(1));
+    let sent = system.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].1.contains("Lamzu Atlantis"), "{}", sent[0].1);
+    assert!(sent[0].1.contains("ATK RS7"), "{}", sent[0].1);
+}
+
+#[gpui_kit::test]
+fn software_presets_ignore_a_keyboard_that_is_loading_or_unread(cx: &mut TestAppContext) {
+    let service = Arc::new(MockPeripheralService::new());
+    service.set_dry_run(false);
+    let (handle, app) = open_shared_app(cx, service.clone(), AppOptions::default());
+    click(cx, handle, device_element_id(&keyboard()));
+    click(cx, handle, key_id(KEY_E));
+    click(cx, handle, "actuation-inc");
+    apply(cx, handle);
+    let saved = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            format!(
+                "{:?}",
+                app.read(cx).config().software_profiles[keyboard().as_str()]
+            )
+        })
+    };
+    let good = saved(cx);
+    let switch = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.request_tray_profile_switch(&keyboard(), 2, window, cx);
+            });
+        })
+        .unwrap();
+        settle(cx, handle);
+    };
+
+    service.hold_details(&keyboard());
+    app.update(cx, AgnoPeriphApp::refresh);
+    settle(cx, handle);
+    switch(cx);
+    app.update(cx, AgnoPeriphApp::sync_hardware_now);
+    settle(cx, handle);
+    assert!(!cx.update(|cx| app.read(cx).has_pending_writes()));
+    assert_eq!(saved(cx), good);
+
+    // A read that fails outright ends in an error state, not in loading.
+    service.fail_details(&keyboard(), Some("timed out waiting for a reply"));
+    finish_reads(cx, handle, &service, &[keyboard()]);
+    assert!(!is_device_loading(cx, &app, &keyboard()));
+    assert!(!exists(cx, handle, "device-loading"));
+    assert!(!exists(cx, handle, key_id(KEY_E)));
+    assert!(!exists(cx, handle, ("preset", 0u64)));
+    assert_eq!(keyboard_snapshot(cx, &app).warnings.len(), 1);
+    switch(cx);
+    assert!(cx.update(|cx| app.read(cx).banner().is_some()));
+    assert_eq!(saved(cx), good);
+
+    service.fail_details(&keyboard(), None);
+    app.update(cx, AgnoPeriphApp::refresh);
+    settle(cx, handle);
+    switch(cx);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(2));
+}
+
+#[gpui_kit::test]
+fn a_device_lost_during_its_full_read_is_rescanned(cx: &mut TestAppContext) {
+    let service = Arc::new(MockPeripheralService::new());
+    service.fail_details(&keyboard(), Some("The device is not connected."));
+    let (handle, app) = open_shared_app(cx, service.clone(), AppOptions::default());
+    assert!(!is_device_loading(cx, &app, &keyboard()));
+    assert_eq!(keyboard_snapshot(cx, &app).warnings.len(), 1);
+
+    service.fail_details(&keyboard(), None);
+    cx.executor().advance_clock(Duration::from_millis(1200));
+    settle(cx, handle);
+
+    assert_eq!(keyboard_snapshot(cx, &app).warnings, []);
+    assert!(keyboard_snapshot(cx, &app).hall_effect.is_some());
+}
+
+#[gpui_kit::test]
+fn a_hotplug_refresh_keeps_edits_selection_and_tab_while_loading(cx: &mut TestAppContext) {
+    let service = Arc::new(MockPeripheralService::new());
+    let (handle, app) = open_shared_app(cx, service.clone(), AppOptions::default());
+    click(cx, handle, device_element_id(&keyboard()));
+    open_tab(cx, handle, &app, KeyboardTab::Lighting);
+    click(cx, handle, "rgb-0-preset-5");
+    let edits = cx.update(|cx| app.read(cx).pending_changes());
+    assert_ne!(edits, []);
+
+    service.hold_details(&keyboard());
+    service.unplug(&mouse());
+    scan_twice(cx, handle, &app);
+
+    assert!(is_device_loading(cx, &app, &keyboard()));
+    assert_eq!(selected_id(cx, &app), Some(keyboard()));
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.keyboard_tab(), KeyboardTab::Lighting);
+        assert_eq!(app.pending_changes(), edits);
+        assert!(app.can_undo_draft());
+        assert!(!app.can_apply());
+    });
+    assert!(exists(cx, handle, "device-loading"));
+    assert!(!exists(cx, handle, "dirty-apply"));
+    app.update(cx, AgnoPeriphApp::undo_draft);
+    assert!(is_dirty(cx, &app), "nothing changes while loading");
+
+    finish_reads(cx, handle, &service, &[keyboard()]);
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.keyboard_tab(), KeyboardTab::Lighting);
+        assert_eq!(app.pending_changes(), edits);
+        assert!(app.can_undo_draft());
+        assert!(app.can_apply());
+    });
+    assert!(exists(cx, handle, "dirty-apply"));
+}
+
+#[gpui_kit::test]
+fn parked_edits_survive_their_device_returning_still_loading(cx: &mut TestAppContext) {
+    let service = Arc::new(MockPeripheralService::new());
+    let (handle, app) = open_shared_app(cx, service.clone(), AppOptions::default());
+    click(cx, handle, device_element_id(&keyboard()));
+    click(cx, handle, key_id(KEY_E));
+    click(cx, handle, "actuation-inc");
+    let edits = cx.update(|cx| app.read(cx).pending_changes());
+
+    service.unplug(&keyboard());
+    scan_twice(cx, handle, &app);
+    service.hold_details(&keyboard());
+    service.plug_in(&keyboard());
+    scan_twice(cx, handle, &app);
+
+    assert!(is_device_loading(cx, &app, &keyboard()));
+    assert!(cx.update(|cx| app.read(cx).has_unsaved(&keyboard())));
+    click(cx, handle, device_element_id(&keyboard()));
+    assert!(is_dirty(cx, &app));
+    assert!(!exists(cx, handle, "dirty-apply"));
+
+    finish_reads(cx, handle, &service, &[keyboard()]);
+    assert_eq!(cx.update(|cx| app.read(cx).pending_changes()), edits);
+}
+
+/// Counts the full reads and hardware syncs the app asks for on one device.
+struct CountingLoads {
+    inner: Arc<MockPeripheralService>,
+    loads: Arc<AtomicUsize>,
+    syncs: Arc<AtomicUsize>,
+}
+
+impl PeripheralService for CountingLoads {
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
+    }
+
+    fn set_dry_run(&self, dry_run: bool) {
+        self.inner.set_dry_run(dry_run);
+    }
+
+    fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+        self.inner.refresh()
+    }
+
+    fn identify(&self, found: &mut dyn FnMut(&DeviceSnapshot)) -> CoreResult<Vec<DeviceSnapshot>> {
+        self.inner.identify(found)
+    }
+
+    fn load_device(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        if *device == keyboard() {
+            self.loads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.load_device(device)
+    }
+
+    fn apply(
+        &self,
+        device: &DeviceId,
+        change: SettingChange,
+    ) -> Result<DeviceSnapshot, ApplyError> {
+        self.inner.apply(device, change)
+    }
+
+    fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        if *device == keyboard() {
+            self.syncs.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.sync_hardware_state(device)
+    }
+
+    fn packet_log(&self) -> Vec<PacketTraceEntry> {
+        self.inner.packet_log()
+    }
+
+    fn clear_packet_log(&self) {
+        self.inner.clear_packet_log();
+    }
+}
+
+#[gpui_kit::test]
+fn a_newer_refresh_replaces_the_reads_still_waiting(cx: &mut TestAppContext) {
+    let mock = held_mock(&[keyboard()]);
+    let loads = Arc::new(AtomicUsize::new(0));
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let service = CountingLoads {
+        inner: mock.clone(),
+        loads: loads.clone(),
+        syncs: syncs.clone(),
+    };
+    let (handle, app) = open_app(cx, service);
+    click(cx, handle, device_element_id(&keyboard()));
+    // One interval asks again once for each refresh that is still waiting.
+    let reads_per_interval = |cx: &mut TestAppContext| {
+        let before = loads.load(Ordering::Relaxed);
+        cx.executor().advance_clock(LOAD_RETRY_INTERVAL);
+        settle(cx, handle);
+        loads.load(Ordering::Relaxed) - before
+    };
+    assert_eq!(reads_per_interval(cx), 1);
+
+    app.update(cx, AgnoPeriphApp::refresh);
+    settle(cx, handle);
+    assert_eq!(reads_per_interval(cx), 1);
+
+    click(cx, handle, "dry-run");
+    click(cx, handle, "ok");
+    assert!(!cx.update(|cx| app.read(cx).is_dry_run()));
+    assert_eq!(reads_per_interval(cx), 1);
+
+    // Nothing polls or syncs the keyboard until it has been read.
+    app.update(cx, AgnoPeriphApp::sync_hardware_now);
+    settle(cx, handle);
+    assert_eq!(syncs.load(Ordering::Relaxed), 0);
+    assert!(!cx.update(|cx| app.read(cx).is_live_polling()));
+
+    finish_reads(cx, handle, &mock, &[keyboard()]);
+    assert!(!is_device_loading(cx, &app, &keyboard()));
+    assert!(cx.update(|cx| app.read(cx).is_live_polling()));
+    app.update(cx, AgnoPeriphApp::sync_hardware_now);
+    settle(cx, handle);
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+    assert_eq!(reads_per_interval(cx), 0);
 }
 
 /// One background scan; a change only counts on its second sighting.

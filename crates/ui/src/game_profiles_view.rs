@@ -772,7 +772,9 @@ fn render_matrix(
                 div()
                     .text_size(dp(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(if device.profiles.is_some() {
+                    .child(if device.is_loading {
+                        "Loading…"
+                    } else if device.profiles.is_some() {
                         "Onboard profiles"
                     } else if slots.is_empty() {
                         "No presets"
@@ -786,6 +788,17 @@ fn render_matrix(
             .py(dp(10.))
             .border_t_1()
             .border_color(cx.theme().border);
+        if device.is_loading {
+            rows.push(
+                row.child(name)
+                    .child(muted_note(
+                        "Its presets appear once the device has been read.",
+                        cx.theme(),
+                    ))
+                    .into_any_element(),
+            );
+            continue;
+        }
         if slots.is_empty() {
             rows.push(
                 row.child(name)

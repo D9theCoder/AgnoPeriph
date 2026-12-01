@@ -842,6 +842,32 @@ fn capture_unavailable_devices() {
 
 #[test]
 #[ignore = "needs a GPU adapter; run with --ignored to write PNGs"]
+fn capture_loading_devices() {
+    let mut cx = headless();
+    let keyboard = DeviceId::new(MOCK_KEYBOARD_ID);
+    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        // The keyboard stays loading beside a mouse that has been read.
+        let service = MockPeripheralService::new();
+        service.hold_details(&keyboard);
+        let (handle, _) = open_with(&mut cx, service, HEIGHT);
+        set_theme(&mut cx, handle, mode);
+        save(&mut cx, handle, &format!("loading-sidebar-{suffix}"));
+        click(&mut cx, handle, device_element_id(&keyboard));
+        save(&mut cx, handle, &format!("loading-device-{suffix}"));
+        click(&mut cx, handle, "nav-game-profiles");
+        save(&mut cx, handle, &format!("loading-game-profiles-{suffix}"));
+
+        let service = MockPeripheralService::new();
+        service.fail_details(&keyboard, Some("timed out waiting for a reply"));
+        let (handle, _) = open_with(&mut cx, service, HEIGHT);
+        set_theme(&mut cx, handle, mode);
+        click(&mut cx, handle, device_element_id(&keyboard));
+        save(&mut cx, handle, &format!("loading-failed-{suffix}"));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored to write PNGs"]
 fn capture_config_notice() {
     let mut cx = headless();
     // Built by hand, so nothing is read from or written to disk.

@@ -117,6 +117,7 @@ impl CalibrationModal {
         let started = self.app.update(cx, |app, cx| {
             if app.is_busy_for(&device)
                 || app.is_loading()
+                || app.is_device_loading(&device)
                 || app.calibration.is_active
                 || app.calibration.is_starting
             {
@@ -208,6 +209,11 @@ impl Render for CalibrationModal {
                 cx.theme(),
             ));
         };
+        if device.is_loading {
+            return v_flex()
+                .id("calibration-modal")
+                .child(muted_note("Reading the keyboard’s settings…", cx.theme()));
+        }
         let Some(he) = device.hall_effect.as_ref() else {
             return v_flex().id("calibration-modal").child(muted_note(
                 "This device doesn’t have magnetic switches to calibrate.",

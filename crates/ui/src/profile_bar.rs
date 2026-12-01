@@ -229,7 +229,7 @@ impl AgnoPeriphApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_busy_for(device) || self.is_loading() {
+        if self.is_busy_for(device) || self.is_loading() || self.is_device_loading(device) {
             return;
         }
         if self.has_unsaved(device) {
@@ -273,7 +273,7 @@ impl AgnoPeriphApp {
 
     /// The selected device's values (with unsaved edits) as profile JSON.
     pub fn export_profile_json(&self) -> Option<(String, String)> {
-        let device = self.selected_device()?;
+        let device = self.selected_device().filter(|d| !d.is_loading)?;
         let preset = self
             .current_slot(device.id())
             .map(|slot| self.config.preset_name(device.id(), ProfileSlot::new(slot)));
@@ -353,7 +353,7 @@ impl AgnoPeriphApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(raw) = self.selected_raw() else {
+        let Some(raw) = self.selected_raw().filter(|raw| !raw.is_loading) else {
             return;
         };
         let preview = ImportPreview::parse(file_name, text, raw);
@@ -408,9 +408,20 @@ impl AgnoPeriphApp {
 
     /// Saves the outgoing preset and writes what turns the keyboard into `slot`.
     fn write_software_switch(&mut self, mut job: WriteJob, slot: u8, cx: &mut Context<Self>) {
-        if self.device(&job.device).is_none() {
-            let gone = CoreError::DeviceNotFound(job.device.to_string());
-            let failure = Some((0, 1, ApplyError::rejected(gone)));
+        let refused = match self.device(&job.device) {
+            None => Some(CoreError::DeviceNotFound(job.device.to_string())),
+            // A refresh replaced the keyboard meanwhile: switch once it has been read.
+            Some(device) if device.is_loading => {
+                self.requeue(job, cx);
+                return;
+            }
+            Some(device) if !device.has_preset_data() => Some(CoreError::Validation(
+                "the keyboard’s settings couldn’t be read; refresh and try again".to_owned(),
+            )),
+            Some(_) => None,
+        };
+        if let Some(error) = refused {
+            let failure = Some((0, 1, ApplyError::rejected(error)));
             self.finish_job(&job.device, &job.origin, (None, failure), cx);
             return;
         }
@@ -445,6 +456,7 @@ impl AgnoPeriphApp {
             return;
         };
         if snapshot.profiles.is_some()
+            || !snapshot.has_preset_data()
             || !snapshot.capabilities.has_hall_effect()
             || snapshot
                 .warnings
@@ -471,7 +483,10 @@ impl AgnoPeriphApp {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.device(device).is_some_and(|d| d.profiles.is_none()) {
+        if self
+            .device(device)
+            .is_some_and(|d| d.profiles.is_none() && d.has_preset_data())
+        {
             self.config.ensure_software_profiles(device);
         }
         self.config

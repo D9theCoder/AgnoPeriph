@@ -88,15 +88,24 @@ impl AgnoPeriphApp {
             .map(|device| TrayDevice {
                 id: device.id().clone(),
                 name: device.info.model_name.clone(),
-                power: power_label(
-                    device.info.connection,
-                    device
-                        .capabilities
-                        .has_battery()
-                        .then_some(device.battery)
-                        .flatten(),
-                ),
-                slots: self.preset_slots(device),
+                power: if device.is_loading {
+                    Some("Loading…".to_owned())
+                } else {
+                    power_label(
+                        device.info.connection,
+                        device
+                            .capabilities
+                            .has_battery()
+                            .then_some(device.battery)
+                            .flatten(),
+                    )
+                },
+                // A device still loading can't switch, so it offers nothing to pick.
+                slots: if device.is_loading {
+                    Vec::new()
+                } else {
+                    self.preset_slots(device)
+                },
                 active_slot: self.current_slot(device.id()),
             })
             .collect();

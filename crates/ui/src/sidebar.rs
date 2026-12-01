@@ -4,10 +4,11 @@ use agnoperiph_core::{BatteryStatus, ConnectionKind, DeviceId};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable,
+    ActiveTheme, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     scroll::ScrollableElement,
+    spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
@@ -269,9 +270,19 @@ fn render_row(
                                 .text_color(muted)
                                 .child(connection_icon(info.connection).size(dp(13.)))
                                 .child(short_connection(info.connection))
-                                .when_some(battery, |this, battery| {
-                                    this.child(battery_note(battery, cx))
-                                }),
+                                .when(device.is_loading, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .ml(dp(8.))
+                                            .gap(dp(4.))
+                                            .child(Spinner::new().xsmall())
+                                            .child("Loading…"),
+                                    )
+                                })
+                                .when_some(
+                                    battery.filter(|_| !device.is_loading),
+                                    |this, battery| this.child(battery_note(battery, cx)),
+                                ),
                         ),
                 ),
         )

@@ -435,6 +435,10 @@ struct MockDevice {
     live_travel_error_count: usize,
     live_travel_error_message: Option<String>,
     transport: GuardedTransport<MockHidTransport>,
+    /// Keeps the full read pending, see [`MockPeripheralService::hold_details`].
+    is_held: bool,
+    /// Why the full read fails, see [`MockPeripheralService::fail_details`].
+    load_failure: Option<String>,
 }
 
 impl MockDevice {
@@ -455,6 +459,19 @@ impl MockDevice {
             live_travel_error_count: 0,
             live_travel_error_message: None,
             transport,
+            is_held: false,
+            load_failure: None,
+        }
+    }
+
+    /// The device as a caller may see it: identified only while held, or failed.
+    fn view(&self) -> DeviceSnapshot {
+        let identified =
+            DeviceSnapshot::identified(self.presented.info.clone(), self.presented.capabilities);
+        match &self.load_failure {
+            _ if self.is_held => identified,
+            Some(message) => identified.failed_to_load(message.clone()),
+            None => self.presented.clone(),
         }
     }
 
@@ -635,6 +652,35 @@ impl MockPeripheralService {
         self.simulate_hardware_change(device, |stored| stored.battery = Some(battery));
     }
 
+    /// Keeps a device's full read pending: [`PeripheralService::identify`] returns it as
+    /// loading and [`PeripheralService::load_device`] asks to be called again.
+    pub fn hold_details(&self, device: &DeviceId) {
+        self.edit_device(device, |d| d.is_held = true);
+    }
+
+    /// Lets a read held by [`Self::hold_details`] finish.
+    pub fn release_details(&self, device: &DeviceId) {
+        self.edit_device(device, |d| d.is_held = false);
+    }
+
+    /// Makes a device's full read fail with `message`, until `None` is passed.
+    pub fn fail_details(&self, device: &DeviceId, message: Option<&str>) {
+        self.edit_device(device, |d| d.load_failure = message.map(str::to_owned));
+    }
+
+    fn edit_device(&self, device: &DeviceId, edit: impl FnOnce(&mut MockDevice)) {
+        let mut state = lock(&self.state);
+        let state = &mut *state;
+        if let Some(target) = state
+            .devices
+            .iter_mut()
+            .chain(&mut state.unplugged)
+            .find(|d| d.presented.info.id == *device)
+        {
+            edit(target);
+        }
+    }
+
     /// Sets the peripherals that are attached but can't be opened.
     pub fn set_unavailable(&self, unavailable: Vec<UnavailableDevice>) {
         let mut state = lock(&self.state);
@@ -725,6 +771,33 @@ impl PeripheralService for MockPeripheralService {
         Ok(state.devices.iter().map(|d| d.presented.clone()).collect())
     }
 
+    fn identify(&self, found: &mut dyn FnMut(&DeviceSnapshot)) -> CoreResult<Vec<DeviceSnapshot>> {
+        let mut devices = self.refresh()?;
+        {
+            let state = lock(&self.state);
+            for (snapshot, device) in devices.iter_mut().zip(&state.devices) {
+                if device.is_held || device.load_failure.is_some() {
+                    *snapshot =
+                        DeviceSnapshot::identified(snapshot.info.clone(), snapshot.capabilities);
+                }
+            }
+        }
+        for snapshot in &devices {
+            found(snapshot);
+        }
+        Ok(devices)
+    }
+
+    fn load_device(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        let state = lock(&self.state);
+        let target = state
+            .devices
+            .iter()
+            .find(|d| d.presented.info.id == *device)
+            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
+        Ok((!target.is_held).then(|| target.view()))
+    }
+
     fn unavailable_devices(&self) -> Vec<UnavailableDevice> {
         lock(&self.state).unavailable.clone()
     }
@@ -765,7 +838,7 @@ impl PeripheralService for MockPeripheralService {
             .find(|d| d.presented.info.id == *device)
             .ok_or_else(|| ApplyError::rejected(CoreError::DeviceNotFound(device.to_string())))?;
 
-        validate_change(&target.presented, &change).map_err(ApplyError::rejected)?;
+        validate_change(&target.view(), &change).map_err(ApplyError::rejected)?;
         let frames = target
             .codec
             .encode(&change, &target.presented)
@@ -836,7 +909,7 @@ impl PeripheralService for MockPeripheralService {
             .iter_mut()
             .find(|d| d.presented.info.id == *device)
             .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
-        if target.presented.is_preview {
+        if target.presented.is_preview || target.is_held || target.load_failure.is_some() {
             return Ok(None);
         }
         let mut next = target.presented.clone();
@@ -868,7 +941,12 @@ impl PeripheralService for MockPeripheralService {
         Ok(lock(&self.state)
             .devices
             .iter()
-            .find(|d| d.presented.info.id == *device && !d.presented.is_preview)
+            .find(|d| {
+                d.presented.info.id == *device
+                    && !d.presented.is_preview
+                    && !d.is_held
+                    && d.load_failure.is_none()
+            })
             .map(|d| d.presented.clone()))
     }
 }
@@ -991,6 +1069,7 @@ fn lamzu_atlantis_snapshot() -> DeviceSnapshot {
         keyboard_config: None,
         warnings: Vec::new(),
         is_preview: false,
+        is_loading: false,
     }
 }
 
@@ -1087,6 +1166,7 @@ fn atk_rs7_snapshot() -> DeviceSnapshot {
         keyboard_config: Some(atk_rs7_keyboard_config()),
         warnings: Vec::new(),
         is_preview: false,
+        is_loading: false,
     }
 }
 

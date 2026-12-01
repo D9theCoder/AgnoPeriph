@@ -117,6 +117,10 @@ impl AgnoPeriphApp {
 
     /// Drops parked values the device now holds.
     pub(crate) fn renormalize_parked_draft(&mut self, snapshot: &DeviceSnapshot) {
+        // Settings that weren't read would drop the edits made to them.
+        if snapshot.is_partial() {
+            return;
+        }
         if let Some(parked) = self.parked.get_mut(snapshot.id()) {
             parked.draft.normalize(snapshot);
             if parked.draft.is_empty() {
@@ -150,7 +154,9 @@ impl AgnoPeriphApp {
     }
 
     pub(crate) fn has_dirty_bar(&self) -> bool {
-        self.is_dirty() && self.draft_device.as_ref() == self.selected_device_id()
+        self.is_dirty()
+            && self.draft_device.as_ref() == self.selected_device_id()
+            && self.selected_raw().is_some_and(|raw| !raw.is_partial())
     }
 
     /// The unsaved edits as the dirty bar lists them.
@@ -169,14 +175,18 @@ impl AgnoPeriphApp {
 
     /// Whether Apply would send something right now.
     pub fn can_apply(&self) -> bool {
-        self.is_dirty() && !self.has_pending_writes_here() && !self.is_loading()
+        self.is_dirty()
+            && !self.has_pending_writes_here()
+            && !self.is_loading()
+            && !self.is_selected_loading()
     }
 
     pub(crate) fn sync_effective(&mut self) {
         self.effective = match (&self.selected, self.draft.is_empty()) {
-            (Some(id), false) if self.draft_device.as_ref() == Some(id) => {
-                self.device(id).map(|raw| self.draft.overlay(raw))
-            }
+            (Some(id), false) if self.draft_device.as_ref() == Some(id) => self
+                .device(id)
+                .filter(|raw| !raw.is_partial())
+                .map(|raw| self.draft.overlay(raw)),
             _ => None,
         };
     }
@@ -199,7 +209,9 @@ impl AgnoPeriphApp {
             .and_then(|id| self.device(id))
             .cloned();
         if let Some(raw) = raw {
-            self.draft.normalize(&raw);
+            if !raw.is_partial() {
+                self.draft.normalize(&raw);
+            }
         } else {
             self.draft = DeviceDraft::default();
             self.history.clear();
@@ -223,7 +235,7 @@ impl AgnoPeriphApp {
         if self.has_pending_writes_here() || self.is_loading() {
             return;
         }
-        let Some(raw) = self.selected_raw().cloned() else {
+        let Some(raw) = self.selected_raw().filter(|raw| !raw.is_loading).cloned() else {
             return;
         };
         if self.draft_device.as_ref() != Some(raw.id()) {
@@ -256,7 +268,7 @@ impl AgnoPeriphApp {
 
     /// Reverts the most recent edit step.
     pub fn undo_draft(&mut self, cx: &mut Context<Self>) {
-        if self.has_pending_writes_here() {
+        if self.has_pending_writes_here() || self.is_selected_loading() {
             return;
         }
         let Some(previous) = self.history.pop() else {
@@ -278,7 +290,7 @@ impl AgnoPeriphApp {
 
     /// Reverts every pending change and offers Undo in a notification.
     pub fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dirty() || self.has_pending_writes_here() {
+        if !self.is_dirty() || self.has_pending_writes_here() || self.is_selected_loading() {
             return;
         }
         let Some(device) = self.draft_device.clone() else {
@@ -323,6 +335,9 @@ impl AgnoPeriphApp {
 
     /// Brings back the last discarded edits, when their device is still selected.
     pub fn restore_discarded(&mut self, cx: &mut Context<Self>) {
+        if self.is_selected_loading() {
+            return;
+        }
         let Some((device, draft)) = self.discarded.take() else {
             return;
         };

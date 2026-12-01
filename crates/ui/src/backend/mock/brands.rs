@@ -213,6 +213,7 @@ fn razer_snapshot(profile: RazerProductProfile) -> DeviceSnapshot {
         keyboard_config: None,
         warnings: Vec::new(),
         is_preview: false,
+        is_loading: false,
     }
 }
 
@@ -291,6 +292,7 @@ fn pulsar_snapshot() -> DeviceSnapshot {
         keyboard_config: None,
         warnings: Vec::new(),
         is_preview: false,
+        is_loading: false,
     }
 }
 
@@ -429,6 +431,7 @@ fn via_snapshot() -> DeviceSnapshot {
         keyboard_config: None,
         warnings: Vec::new(),
         is_preview: false,
+        is_loading: false,
     }
 }
 
@@ -503,6 +506,7 @@ fn wooting_snapshot(profile: WootingProductProfile) -> DeviceSnapshot {
         keyboard_config: None,
         warnings: Vec::new(),
         is_preview: false,
+        is_loading: false,
     }
 }
 

@@ -477,6 +477,7 @@ impl AgnoPeriphApp {
         self.route() == Route::Device
             && self.keyboard_tab() == KeyboardTab::Triggers
             && self.has_live_travel()
+            && !self.is_selected_loading()
             && self.has_window()
             && !self.tester.is_window_hidden
             && !self.is_calibrating()

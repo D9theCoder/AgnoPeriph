@@ -55,6 +55,8 @@ use crate::{
 pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 /// How often wired peripherals are checked for direct onboard edits (e.g. `Fn + RGB`, Win Lock).
 pub const HARDWARE_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+/// The wait before asking again for a full read that couldn't run yet.
+pub const LOAD_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Notice shown above the workspace after a failed operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,9 +83,9 @@ struct RefreshReply {
 }
 
 impl RefreshReply {
-    fn read(service: &dyn PeripheralService) -> Self {
-        // The unavailable list is only current once `refresh` has returned.
-        let devices = service.refresh();
+    fn read(service: &dyn PeripheralService, found: &mut dyn FnMut(&DeviceSnapshot)) -> Self {
+        // The unavailable list is only current once `identify` has returned.
+        let devices = service.identify(found);
         Self {
             devices,
             unavailable: service.unavailable_devices(),
@@ -159,6 +161,37 @@ struct SwitchTiming {
     span: Span<'static>,
     writes: usize,
     failed: usize,
+}
+
+/// Times a refresh until its first device and until every device has been read.
+#[derive(Debug, Default)]
+struct LoadTiming {
+    first_device: Option<Span<'static>>,
+    full_snapshot: Option<Span<'static>>,
+}
+
+impl LoadTiming {
+    fn start(log: &TimingLog, dry_run: bool) -> Self {
+        let span = |op| {
+            let mut span = log.span(op);
+            span.field("dry_run", &dry_run);
+            Some(span)
+        };
+        Self {
+            first_device: span("first_device"),
+            full_snapshot: span("full_snapshot"),
+        }
+    }
+
+    fn cancel(&mut self) {
+        // A dropped span is written, so an abandoned one has to be cancelled.
+        for span in [self.first_device.take(), self.full_snapshot.take()]
+            .into_iter()
+            .flatten()
+        {
+            span.cancel();
+        }
+    }
 }
 
 /// Top-level destination shown in the workspace.
@@ -332,22 +365,25 @@ impl AppOptions {
     }
 }
 
-/// The oldest queued job whose device has no write in flight.
+/// The oldest queued job whose device has been read and has no write in flight.
 fn next_startable(
     queue: &VecDeque<WriteJob>,
     in_flight: &BTreeMap<DeviceId, JobOrigin>,
+    is_loading: impl Fn(&DeviceId) -> bool,
 ) -> Option<usize> {
     queue
         .iter()
-        .position(|job| !in_flight.contains_key(&job.device))
+        .position(|job| !in_flight.contains_key(&job.device) && !is_loading(&job.device))
 }
 
 /// The AgnoPeriph main window.
 ///
 /// Owns the loaded device snapshots and all view state. Every service call runs on the
-/// background executor; replies to superseded refreshes are dropped by revision. Writes
-/// are queued so automatic switches never drop: each device runs its own jobs one at a
-/// time and in order, without waiting for other devices.
+/// background executor; replies to superseded refreshes are dropped by revision. A refresh
+/// lists the devices as soon as they are identified, then reads them in parallel; one that
+/// is still loading takes no writes. Writes are queued so automatic switches never drop:
+/// each device runs its own jobs one at a time and in order, without waiting for other
+/// devices.
 pub struct AgnoPeriphApp {
     pub(crate) service: Arc<dyn PeripheralService>,
     pub(crate) system: Arc<dyn SystemIntegration>,
@@ -420,6 +456,7 @@ pub struct AgnoPeriphApp {
     pub(crate) auto_switch_note: Option<SharedString>,
     timing: TimingLog,
     switch_timing: Option<SwitchTiming>,
+    load_timing: LoadTiming,
     pub(crate) calibration: calibration::CalibrationUi,
     pub(crate) controls: Option<Controls>,
     pub(crate) window_handle: Option<AnyWindowHandle>,
@@ -520,6 +557,7 @@ impl AgnoPeriphApp {
             auto_switch_note: None,
             timing: options.timing,
             switch_timing: None,
+            load_timing: LoadTiming::default(),
             calibration: calibration::CalibrationUi::default(),
             controls: None,
             window_handle: None,
@@ -750,8 +788,25 @@ impl AgnoPeriphApp {
         self.dry_run
     }
 
+    /// Whether a refresh is still identifying devices. Their full reads follow, see
+    /// [`Self::is_device_loading`].
     pub fn is_loading(&self) -> bool {
         self.is_loading
+    }
+
+    /// Whether `device` is listed but its full read hasn't finished.
+    pub fn is_device_loading(&self, device: &DeviceId) -> bool {
+        self.device(device).is_some_and(|d| d.is_loading)
+    }
+
+    pub fn has_loading_devices(&self) -> bool {
+        self.devices.iter().any(|d| d.is_loading)
+    }
+
+    pub(crate) fn is_selected_loading(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|device| self.is_device_loading(device))
     }
 
     /// `true` while a user-visible write to the selected device is in flight; background
@@ -817,13 +872,17 @@ impl AgnoPeriphApp {
     /// Re-enumerates devices. Previous data stays visible until the reply lands.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let service = self.service.clone();
-        self.run_refresh(cx, false, move || RefreshReply::read(service.as_ref()));
+        self.run_refresh(cx, false, move |found| {
+            RefreshReply::read(service.as_ref(), found)
+        });
     }
 
     /// A refresh the app starts on its own, so unfinished edits survive it.
     pub(crate) fn refresh_keeping_work(&mut self, cx: &mut Context<Self>) {
         let service = self.service.clone();
-        self.run_refresh(cx, true, move || RefreshReply::read(service.as_ref()));
+        self.run_refresh(cx, true, move |found| {
+            RefreshReply::read(service.as_ref(), found)
+        });
     }
 
     pub(crate) fn has_loaded(&self) -> bool {
@@ -847,9 +906,9 @@ impl AgnoPeriphApp {
             return;
         }
         let service = self.service.clone();
-        self.run_refresh(cx, false, move || {
+        self.run_refresh(cx, false, move |found| {
             service.set_dry_run(dry_run);
-            RefreshReply::read(service.as_ref())
+            RefreshReply::read(service.as_ref(), found)
         });
     }
 
@@ -857,19 +916,172 @@ impl AgnoPeriphApp {
         &mut self,
         cx: &mut Context<Self>,
         keeps_work: bool,
-        work: impl FnOnce() -> RefreshReply + Send + 'static,
+        work: impl FnOnce(&mut dyn FnMut(&DeviceSnapshot)) -> RefreshReply + Send + 'static,
     ) {
         self.revision += 1;
         let revision = self.revision;
         self.is_loading = true;
+        self.load_timing.cancel();
+        self.load_timing = LoadTiming::start(&self.timing, self.dry_run);
         cx.notify();
+        let (found_sender, found) = async_channel::unbounded();
         cx.spawn(async move |this, cx| {
-            let reply = cx.background_spawn(async move { work() }).await;
+            let reply = cx.background_spawn(async move {
+                work(&mut move |snapshot: &DeviceSnapshot| {
+                    let _ = found_sender.try_send(snapshot.clone());
+                })
+            });
+            // Ends once the work drops the sender.
+            while let Ok(snapshot) = found.recv().await {
+                let shown = this.update(cx, |this, cx| this.show_found(revision, snapshot, cx));
+                if shown.is_err() {
+                    return;
+                }
+            }
+            let reply = reply.await;
             let _ = this.update(cx, |this, cx| {
                 this.finish_refresh(revision, keeps_work, reply, cx);
             });
         })
         .detach();
+    }
+
+    /// Lists a newly identified device while the refresh is still identifying others. A
+    /// device already listed keeps its values until the whole list arrives.
+    fn show_found(&mut self, revision: u64, found: DeviceSnapshot, cx: &mut Context<Self>) {
+        if revision != self.revision {
+            return;
+        }
+        self.mark_first_device(&found);
+        if self.device(found.id()).is_some() {
+            return;
+        }
+        if self.selected.is_none() {
+            self.selected = Some(found.id().clone());
+        }
+        self.devices.push(found);
+        self.request_sync(cx);
+        cx.emit(TrayChanged);
+        cx.notify();
+    }
+
+    fn mark_first_device(&mut self, device: &DeviceSnapshot) {
+        if let Some(mut span) = self.load_timing.first_device.take() {
+            span.text("device", &device.info.model_name);
+        }
+    }
+
+    /// A device identified again keeps the values already on screen, still marked as
+    /// loading, so the selection, tab and unsaved edits have something to stand on.
+    fn keep_last_values(&self, found: DeviceSnapshot) -> DeviceSnapshot {
+        if !found.is_loading {
+            return found;
+        }
+        let Some(last) = self.device(found.id()) else {
+            return found;
+        };
+        let mut kept = last.clone();
+        kept.info = found.info;
+        kept.capabilities = found.capabilities;
+        kept.is_loading = true;
+        kept.is_preview = false;
+        kept
+    }
+
+    /// Starts the full read of every device still loading.
+    fn load_pending_devices(&self, keeps_work: bool, cx: &mut Context<Self>) {
+        for device in self.devices.iter().filter(|d| d.is_loading) {
+            let device = device.id().clone();
+            let service = self.service.clone();
+            let revision = self.revision;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let (service, id) = (service.clone(), device.clone());
+                    let reply = cx
+                        .background_spawn(async move { service.load_device(&id) })
+                        .await;
+                    if let Some(reply) = reply.transpose() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.finish_load(revision, keeps_work, &device, reply, cx);
+                        });
+                        break;
+                    }
+                    cx.background_executor().timer(LOAD_RETRY_INTERVAL).await;
+                    let is_current = this.read_with(cx, |this, _| this.revision == revision);
+                    if !is_current.unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn finish_load(
+        &mut self,
+        revision: u64,
+        keeps_work: bool,
+        device: &DeviceId,
+        reply: CoreResult<DeviceSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if revision != self.revision {
+            return;
+        }
+        let Some(current) = self.device(device).filter(|d| d.is_loading) else {
+            return;
+        };
+        let snapshot = reply.unwrap_or_else(|err| current.failed_to_load(err.to_string()));
+        self.ensure_presets_for(&snapshot);
+        self.store_snapshot(snapshot);
+        if self.draft_device.as_ref() == Some(device) {
+            self.renormalize_draft();
+        }
+        self.sync_packets();
+        self.observe_batteries(cx);
+        if self.selected.as_ref() == Some(device) {
+            self.tester.clear_error();
+            self.update_live_polling(cx);
+            self.request_sync(cx);
+        }
+        if !self.has_loading_devices() {
+            self.finish_loading(keeps_work, cx);
+        }
+        self.pump_queue(cx);
+        cx.emit(TrayChanged);
+        cx.notify();
+    }
+
+    /// Runs once every listed device has been read.
+    fn finish_loading(&mut self, keeps_work: bool, cx: &mut Context<Self>) {
+        if let Some(mut span) = self.load_timing.full_snapshot.take() {
+            let warned = self
+                .devices
+                .iter()
+                .filter(|d| !d.warnings.is_empty())
+                .count();
+            span.field("devices", &self.devices.len());
+            span.field("warned", &warned);
+        }
+        let needs_reconnect = self.devices.iter().any(|d| {
+            d.warnings
+                .iter()
+                .any(|w| crate::backend::is_disconnect_message(&w.message))
+        });
+        if needs_reconnect {
+            self.schedule_auto_reconnect(keeps_work, cx);
+        } else {
+            self.reconnect_attempts = 0;
+        }
+    }
+
+    fn ensure_presets_for(&mut self, device: &DeviceSnapshot) {
+        if device.has_preset_data()
+            && device.profiles.is_none()
+            && device.capabilities.has_hall_effect()
+        {
+            self.config.ensure_software_profiles(device.id());
+        }
     }
 
     /// Copies the packet log only while the inspector is on screen: it is large, and most
@@ -918,6 +1130,9 @@ impl AgnoPeriphApp {
         self.sync_packets();
         // A scan the user didn't ask for must not replace good data with an error.
         if keeps_work && devices.is_err() {
+            self.load_timing.cancel();
+            // Reads the failed scan superseded would otherwise never finish.
+            self.load_pending_devices(keeps_work, cx);
             self.pump_queue(cx);
             cx.notify();
             return;
@@ -951,11 +1166,13 @@ impl AgnoPeriphApp {
         match devices {
             Ok(devices) => {
                 let previous = self.selected.clone();
-                let needs_reconnect = devices.iter().any(|d| {
-                    d.warnings
-                        .iter()
-                        .any(|w| crate::backend::is_disconnect_message(&w.message))
-                });
+                let devices: Vec<DeviceSnapshot> = devices
+                    .into_iter()
+                    .map(|found| self.keep_last_values(found))
+                    .collect();
+                if let Some(first) = devices.first() {
+                    self.mark_first_device(first);
+                }
                 // Unplugged mid-edit: set the edits aside until the device returns.
                 if keeps_work && !is_still_present {
                     self.park_draft();
@@ -973,10 +1190,8 @@ impl AgnoPeriphApp {
                     self.keymap_ui = keymap_panel::KeymapUi::default();
                     self.tester.reset();
                 }
-                for device in &self.devices {
-                    if device.profiles.is_none() && device.capabilities.has_hall_effect() {
-                        self.config.ensure_software_profiles(device.id());
-                    }
+                for device in self.devices.clone() {
+                    self.ensure_presets_for(&device);
                 }
                 // Unsaved edits survive a refresh while their device is still connected. An
                 // automatic scan also keeps those of a device that left.
@@ -993,13 +1208,17 @@ impl AgnoPeriphApp {
                 }
                 self.renormalize_draft();
                 self.observe_batteries(cx);
-                if needs_reconnect {
-                    self.schedule_auto_reconnect(keeps_work, cx);
+                if self.devices.is_empty() {
+                    self.load_timing.cancel();
+                }
+                if self.has_loading_devices() {
+                    self.load_pending_devices(keeps_work, cx);
                 } else {
-                    self.reconnect_attempts = 0;
+                    self.finish_loading(keeps_work, cx);
                 }
             }
             Err(err) => {
+                self.load_timing.cancel();
                 self.devices.clear();
                 self.selected = None;
                 self.parked.clear();
@@ -1046,7 +1265,7 @@ impl AgnoPeriphApp {
         origin: JobOrigin,
         cx: &mut Context<Self>,
     ) {
-        if self.is_busy() || self.is_loading {
+        if self.is_busy() || self.is_loading || self.is_selected_loading() {
             return;
         }
         let Some(device) = self.selected.clone() else {
@@ -1071,7 +1290,9 @@ impl AgnoPeriphApp {
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
         while !self.is_loading
-            && let Some(ix) = next_startable(&self.queue, &self.in_flight)
+            && let Some(ix) = next_startable(&self.queue, &self.in_flight, |device| {
+                self.is_device_loading(device)
+            })
             && let Some(job) = self.queue.remove(ix)
         {
             self.in_flight
@@ -1087,6 +1308,14 @@ impl AgnoPeriphApp {
                 _ => self.run_job(job, cx),
             }
         }
+    }
+
+    /// Gives up `job`'s in-flight slot and puts it back at the head of the queue.
+    pub(crate) fn requeue(&mut self, job: WriteJob, cx: &mut Context<Self>) {
+        self.in_flight.remove(&job.device);
+        self.queue.push_front(job);
+        self.pump_queue(cx);
+        cx.notify();
     }
 
     /// Writes `job`, which already holds its device's in-flight slot.
@@ -1432,7 +1661,8 @@ impl AgnoPeriphApp {
     /// Moves to the next (`forward`) or previous tab, wrapping around.
     pub fn cycle_keyboard_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
         let tabs = self.keyboard_tabs();
-        if tabs.is_empty() || self.route != Route::Device {
+        // A loading device shows no tabs, and keeps the one it will return to.
+        if tabs.is_empty() || self.route != Route::Device || self.is_selected_loading() {
             return;
         }
         let shown = self.keyboard_tab();
@@ -1723,6 +1953,8 @@ impl AgnoPeriphApp {
             .iter()
             .filter(|d| {
                 d.info.connection == ConnectionKind::WiredUsb
+                    && !d.is_loading
+                    && d.failed_read().is_none()
                     && (d.capabilities.has_rgb()
                         || d.capabilities.has_keyboard_config()
                         || d.capabilities.has_profiles())
@@ -1777,6 +2009,7 @@ impl AgnoPeriphApp {
         for snapshot in updates {
             let id = snapshot.id().clone();
             if self.is_loading
+                || self.is_device_loading(&id)
                 || self.has_pending_writes_for(&id)
                 // A write since the read holds newer values.
                 || self.write_counts.get(&id) != write_counts.get(&id)
@@ -1854,13 +2087,12 @@ impl AgnoPeriphApp {
             }
             return;
         }
-        let targets = match self.active_game.as_deref() {
-            Some(id) => self.config.game_profile(id).map(|p| &p.device_targets),
-            None => Some(&self.config.default_targets),
-        };
+        let targets = self.current_targets();
         let switches: Vec<(DeviceId, u8)> = self
             .devices
             .iter()
+            // One still loading is left unmarked, so a later poll switches it.
+            .filter(|d| d.has_preset_data())
             .map(DeviceSnapshot::id)
             // A device with unsaved edits switches once they are applied or discarded.
             .filter(|&id| !self.has_unsaved(id))
@@ -1890,6 +2122,14 @@ impl AgnoPeriphApp {
             self.pump_queue(cx);
             cx.emit(TrayChanged);
             cx.notify();
+        }
+    }
+
+    /// The presets the active game, or else the desktop, assigns to devices.
+    fn current_targets(&self) -> Option<&BTreeMap<String, u8>> {
+        match self.active_game.as_deref() {
+            Some(id) => self.config.game_profile(id).map(|p| &p.device_targets),
+            None => Some(&self.config.default_targets),
         }
     }
 
@@ -1925,16 +2165,15 @@ impl AgnoPeriphApp {
         if self.switch_timing.is_none() || self.is_loading || !self.pending_targets.is_empty() {
             return;
         }
-        let targets = match self.active_game.as_deref() {
-            Some(id) => self.config.game_profile(id).map(|p| &p.device_targets),
-            None => Some(&self.config.default_targets),
-        };
+        let targets = self.current_targets();
         let mut deferred = 0_usize;
-        for id in self.devices.iter().map(DeviceSnapshot::id) {
+        for device in &self.devices {
+            let id = device.id();
             let Some(slot) = targets.and_then(|t| t.get(id.as_str())) else {
                 continue;
             };
-            if self.has_unsaved(id) {
+            // A failed read holds a device back too; a loading one is waited for.
+            if self.has_unsaved(id) || (!device.is_loading && !device.has_preset_data()) {
                 deferred += 1;
             } else if self.applied_targets.get(id.as_str()) != Some(slot) {
                 return;
@@ -1961,7 +2200,12 @@ impl AgnoPeriphApp {
     }
 
     fn maybe_flush_switch_notification(&mut self, cx: &mut Context<Self>) {
-        if !self.pending_targets.is_empty() {
+        let targets = self.current_targets();
+        let is_awaiting_load = self
+            .devices
+            .iter()
+            .any(|d| d.is_loading && targets.is_some_and(|t| t.contains_key(d.id().as_str())));
+        if !self.pending_targets.is_empty() || is_awaiting_load {
             return;
         }
         let Some(notice) = self.pending_switch_notice.take() else {
@@ -1982,6 +2226,9 @@ impl AgnoPeriphApp {
     /// The device's active profile slot: onboard for hardware profiles, host-managed otherwise.
     pub fn current_slot(&self, device: &DeviceId) -> Option<u8> {
         let snapshot = self.device(device)?;
+        if snapshot.is_loading {
+            return None;
+        }
         if let Some(profiles) = &snapshot.profiles {
             return Some(profiles.snapshot.active_slot.index());
         }
@@ -2001,7 +2248,12 @@ impl AgnoPeriphApp {
         slot: u8,
         is_automatic: bool,
     ) -> Option<WriteJob> {
-        let is_software = self.device(device)?.profiles.is_none();
+        let snapshot = self.device(device)?;
+        // Which kind of switch it takes is only known once the device has been read.
+        if snapshot.is_loading {
+            return None;
+        }
+        let is_software = snapshot.profiles.is_none();
         let changes = if is_software {
             Vec::new()
         } else {
@@ -2355,6 +2607,21 @@ impl AgnoPeriphApp {
     ) -> impl IntoElement + use<> {
         let header = self.render_device_header(device, cx);
 
+        if device.is_loading {
+            return v_flex()
+                .gap(dp(12.))
+                .child(header)
+                .child(device_loading_state(&device.info.model_name, cx.theme()));
+        }
+        // With nothing read there are no editors to show, only what went wrong.
+        if let Some(failure) = device.failed_read() {
+            let id = ElementId::Name(format!("device-unread-{}", device.id()).into());
+            let message = format!("{}. Wake or reconnect it, then refresh.", failure.message);
+            return v_flex()
+                .gap(dp(12.))
+                .child(header)
+                .child(Alert::warning(id, message).title("Couldn’t read this device’s settings"));
+        }
         v_flex()
             .gap(dp(12.))
             .child(header)
@@ -2421,7 +2688,7 @@ impl AgnoPeriphApp {
                         .test_support(),
                 )
             })
-            .when(device.is_preview, |this| {
+            .when(device.is_preview && !device.is_loading, |this| {
                 this.child(
                     Tag::secondary()
                         .small()
@@ -2429,7 +2696,9 @@ impl AgnoPeriphApp {
                 )
             });
 
-        let tools = profile_bar::render_header_tools(self, device, cx);
+        let tools = (!device.is_loading && device.failed_read().is_none())
+            .then(|| profile_bar::render_header_tools(self, device, cx))
+            .flatten();
         h_flex()
             .gap(dp(14.))
             .min_h(dp(34.))
@@ -2437,10 +2706,11 @@ impl AgnoPeriphApp {
             .child(chips.flex_1())
             .children(tools)
             .when(
-                device
-                    .hall_effect
-                    .as_ref()
-                    .is_some_and(|he| he.capabilities.supports_calibration_status),
+                !device.is_loading
+                    && device
+                        .hall_effect
+                        .as_ref()
+                        .is_some_and(|he| he.capabilities.supports_calibration_status),
                 |this| {
                     this.child(
                         Button::new("open-calibration")
@@ -2594,6 +2864,27 @@ fn loading_state(theme: &Theme) -> impl IntoElement + use<> {
         .child("Looking for peripherals…")
 }
 
+/// Stands in for a device's editors until its full read finishes.
+fn device_loading_state(name: &str, theme: &Theme) -> impl IntoElement + use<> {
+    v_flex()
+        .id("device-loading")
+        .py_16()
+        .gap_2()
+        .items_center()
+        .text_sm()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(Spinner::new().small())
+                .child(format!("Reading settings from {name}…")),
+        )
+        .child(muted_note(
+            "Its controls appear once everything has been read.",
+            theme,
+        ))
+        .test_support()
+}
+
 impl Render for AgnoPeriphApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -2665,6 +2956,10 @@ mod tests {
     // Not `super::*`: it would bring in GPUI's `test` attribute and shadow the standard one.
     use super::{BTreeMap, DeviceId, JobOrigin, VecDeque, WriteJob, next_startable};
 
+    fn read(_: &DeviceId) -> bool {
+        false
+    }
+
     #[test]
     fn each_device_runs_its_own_jobs_one_at_a_time_and_in_order() {
         let job = |device: &str| WriteJob {
@@ -2675,7 +2970,7 @@ mod tests {
         let mut queue = VecDeque::from([job("a"), job("a"), job("b")]);
         let mut in_flight = BTreeMap::new();
         let mut start = |queue: &mut VecDeque<WriteJob>| {
-            let job = queue.remove(next_startable(queue, &in_flight)?)?;
+            let job = queue.remove(next_startable(queue, &in_flight, read)?)?;
             in_flight.insert(job.device.clone(), job.origin);
             Some(job.device)
         };
@@ -2685,5 +2980,21 @@ mod tests {
         assert_eq!(start(&mut queue), Some(DeviceId::new("b")));
         assert_eq!(start(&mut queue), None);
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn jobs_for_a_device_still_loading_wait_without_blocking_others() {
+        let job = |device: &str| WriteJob {
+            device: DeviceId::new(device),
+            changes: Vec::new(),
+            origin: JobOrigin::CalibrationPoll,
+        };
+        let queue = VecDeque::from([job("a"), job("b")]);
+        let is_loading = |device: &DeviceId| *device == DeviceId::new("a");
+
+        assert_eq!(
+            next_startable(&queue, &BTreeMap::new(), is_loading),
+            Some(1)
+        );
     }
 }

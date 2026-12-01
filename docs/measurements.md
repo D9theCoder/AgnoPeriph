@@ -40,7 +40,10 @@ Each line is `ts_ms=<unix ms> op=<name> ms=<duration>` followed by `key=value` p
 
 | `op` | Covers |
 | --- | --- |
-| `refresh` | Enumerating, opening and reading every device. |
+| `refresh` | Enumerating and opening every device (identification only). |
+| `load_device` | One device's full read. Devices are read in parallel. |
+| `first_device` | From the start of a refresh or dry-run switch until the first device is listed. |
+| `full_snapshot` | From the same start until every listed device has been read. |
 | `apply` | One setting change, including its read-back. The app sends single edits here. |
 | `apply_batch` | Two or more changes applied as one job. |
 | `reopen_device` | Closing and reopening a device, including the backoff sleeps. |
@@ -55,7 +58,8 @@ Each line is `ts_ms=<unix ms> op=<name> ms=<duration>` followed by `key=value` p
 | `dry_run` | `true` means writes never reached the device. Do not use these as a baseline. |
 | `changes`, `change` | Number of changes in a batch, or the kind of a single change. |
 | `attempts`, `ok`, `usb_reset` | How a reopen went. |
-| `writes`, `failed`, `deferred` | Switch jobs run, jobs that failed, and devices held back by unsaved edits. |
+| `writes`, `failed`, `deferred` | Switch jobs run, jobs that failed, and devices held back by unsaved edits or a failed read. |
+| `devices`, `warned`, `warnings` | Devices listed, devices with a read warning, and warnings of one read. |
 
 Notes:
 
@@ -70,7 +74,11 @@ Notes:
   reported an error for.
 - `game_switch` excludes the time before the process poll notices the game.
 - Reports that a driver drains from the input queue before a request are not counted.
-- Mock mode (`--mock`) logs `game_switch` only.
+- Mock mode (`--mock`) logs `first_device`, `full_snapshot` and `game_switch` only.
+- For startup latency, compare `first_device` with `full_snapshot`. Before progressive
+  loading, `refresh` covered the full reads too, so older `refresh` lines are comparable
+  with `full_snapshot`, not with the new `refresh`.
+- A refresh superseded by a newer one logs no `first_device` or `full_snapshot` line.
 
 ## Memory
 
