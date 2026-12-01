@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use hidapi::{BusType, DeviceInfo as HidapiDeviceInfo, HidApi, HidDevice};
@@ -11,21 +11,67 @@ use crate::descriptor::{HidBusType, HidDeviceDescriptor};
 use crate::error::{TransportError, TransportResult};
 use crate::traits::{HidEnumerator, HidTransport};
 
-/// Native OS HID enumerator backed by `hidapi`.
-#[derive(Debug, Default)]
-pub struct HidapiEnumerator;
+/// The parts of a `hidapi` context the enumerator uses, so tests can count bus scans.
+trait HidContext: Sized {
+    /// Creates a context, which scans the bus.
+    fn create() -> TransportResult<Self>;
+    fn rescan(&mut self) -> TransportResult<()>;
+    fn descriptors(&self) -> Vec<HidDeviceDescriptor>;
+    fn open_interface(
+        &self,
+        descriptor: &HidDeviceDescriptor,
+    ) -> TransportResult<Box<dyn HidTransport>>;
+}
 
-impl HidapiEnumerator {
-    pub const fn new() -> Self {
-        Self
+impl HidContext for HidApi {
+    fn create() -> TransportResult<Self> {
+        Self::new().map_err(|err| TransportError::InitFailed(err.to_string()))
+    }
+
+    fn rescan(&mut self) -> TransportResult<()> {
+        self.refresh_devices()
+            .map_err(|err| TransportError::InitFailed(err.to_string()))
+    }
+
+    fn descriptors(&self) -> Vec<HidDeviceDescriptor> {
+        self.device_list().map(descriptor_from_hidapi).collect()
+    }
+
+    fn open_interface(
+        &self,
+        descriptor: &HidDeviceDescriptor,
+    ) -> TransportResult<Box<dyn HidTransport>> {
+        let c_path =
+            CString::new(descriptor.path.as_str()).map_err(|err| TransportError::OpenFailed {
+                path: descriptor.path.clone(),
+                reason: format!("path contains interior NUL byte: {err}"),
+            })?;
+
+        let device =
+            self.open_path(c_path.as_c_str())
+                .map_err(|err| TransportError::OpenFailed {
+                    path: descriptor.path.clone(),
+                    reason: err.to_string(),
+                })?;
+
+        Ok(Box::new(HidapiTransport::new(descriptor.clone(), device)))
     }
 }
 
-impl HidEnumerator for HidapiEnumerator {
+/// One context, created on first use and kept. Only [`Self::enumerate`] scans the bus after
+/// that, because opening a path needs no device list.
+struct SharedContext<C>(Mutex<Option<C>>);
+
+impl<C: HidContext> SharedContext<C> {
     fn enumerate(&self) -> TransportResult<Vec<HidDeviceDescriptor>> {
-        let api = HidApi::new().map_err(|err| TransportError::InitFailed(err.to_string()))?;
-        let mut devices: Vec<HidDeviceDescriptor> =
-            api.device_list().map(descriptor_from_hidapi).collect();
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut devices = if let Some(context) = slot.as_mut() {
+            context.rescan()?;
+            context.descriptors()
+        } else {
+            // A new context has just scanned, so it is not rescanned.
+            slot.insert(C::create()?).descriptors()
+        };
 
         // Sort deterministically by VID, PID, Interface #, Usage Page, Usage ID, Path.
         devices.sort_by(|a, b| {
@@ -54,21 +100,50 @@ impl HidEnumerator for HidapiEnumerator {
         &self,
         descriptor: &HidDeviceDescriptor,
     ) -> TransportResult<Box<dyn HidTransport>> {
-        let api = HidApi::new().map_err(|err| TransportError::InitFailed(err.to_string()))?;
-        let c_path =
-            CString::new(descriptor.path.as_str()).map_err(|err| TransportError::OpenFailed {
-                path: descriptor.path.clone(),
-                reason: format!("path contains interior NUL byte: {err}"),
-            })?;
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(context) = slot.as_ref() {
+            context.open_interface(descriptor)
+        } else {
+            slot.insert(C::create()?).open_interface(descriptor)
+        }
+    }
+}
 
-        let device =
-            api.open_path(c_path.as_c_str())
-                .map_err(|err| TransportError::OpenFailed {
-                    path: descriptor.path.clone(),
-                    reason: err.to_string(),
-                })?;
+/// Native OS HID enumerator backed by `hidapi`.
+pub struct HidapiEnumerator {
+    context: SharedContext<HidApi>,
+}
 
-        Ok(Box::new(HidapiTransport::new(descriptor.clone(), device)))
+impl fmt::Debug for HidapiEnumerator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HidapiEnumerator").finish_non_exhaustive()
+    }
+}
+
+impl Default for HidapiEnumerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HidapiEnumerator {
+    pub const fn new() -> Self {
+        Self {
+            context: SharedContext(Mutex::new(None)),
+        }
+    }
+}
+
+impl HidEnumerator for HidapiEnumerator {
+    fn enumerate(&self) -> TransportResult<Vec<HidDeviceDescriptor>> {
+        self.context.enumerate()
+    }
+
+    fn open_path(
+        &self,
+        descriptor: &HidDeviceDescriptor,
+    ) -> TransportResult<Box<dyn HidTransport>> {
+        self.context.open_path(descriptor)
     }
 }
 
@@ -195,4 +270,57 @@ fn descriptor_from_hidapi(info: &HidapiDeviceInfo) -> HidDeviceDescriptor {
         info.product_string().map(str::to_owned),
         info.serial_number().map(str::to_owned),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::mock::MockHidTransport;
+
+    thread_local! {
+        static SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CountingContext;
+
+    impl HidContext for CountingContext {
+        fn create() -> TransportResult<Self> {
+            SCANS.set(SCANS.get() + 1);
+            Ok(Self)
+        }
+
+        fn rescan(&mut self) -> TransportResult<()> {
+            SCANS.set(SCANS.get() + 1);
+            Ok(())
+        }
+
+        fn descriptors(&self) -> Vec<HidDeviceDescriptor> {
+            [2, 1]
+                .map(|pid| HidDeviceDescriptor::new(1, pid, 0xFF00, 1, 0, format!("mock://{pid}")))
+                .to_vec()
+        }
+
+        fn open_interface(
+            &self,
+            descriptor: &HidDeviceDescriptor,
+        ) -> TransportResult<Box<dyn HidTransport>> {
+            Ok(Box::new(MockHidTransport::new(descriptor.clone())))
+        }
+    }
+
+    #[test]
+    fn each_enumeration_scans_once_however_many_interfaces_are_opened() {
+        let shared = SharedContext::<CountingContext>(Mutex::new(None));
+
+        for expected_scans in 1..=3 {
+            let devices = shared.enumerate().unwrap();
+            assert_eq!(devices.iter().map(|d| d.pid).collect::<Vec<_>>(), [1, 2]);
+            for descriptor in &devices {
+                shared.open_path(descriptor).unwrap();
+            }
+            assert_eq!(SCANS.get(), expected_scans);
+        }
+    }
 }

@@ -5,7 +5,7 @@
 //! outgoing frame through `GuardedTransport`, so validation, dry-run
 //! suppression and packet tracing behave identically.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1450,6 +1450,9 @@ pub struct LiveHidService {
     state: Mutex<LiveState>,
     sink: Arc<SequencedSink>,
     timing: TimingLog,
+    registry: DeviceRegistry,
+    /// The interface path each device last opened on, tried first when it reconnects.
+    last_paths: Mutex<BTreeMap<DeviceId, String>>,
 }
 
 impl fmt::Debug for LiveHidService {
@@ -1495,6 +1498,8 @@ impl LiveHidService {
             }),
             sink: Arc::new(SequencedSink::new()),
             timing: TimingLog::default(),
+            registry: build_registry(),
+            last_paths: Mutex::default(),
         }
     }
 
@@ -1514,19 +1519,24 @@ impl LiveHidService {
         span
     }
 
-    /// Immediately enumerates and opens a fresh driver handle for `device_id` without sleeping.
+    /// Immediately enumerates and opens a fresh driver handle for `device_id` without sleeping,
+    /// trying the path it last opened on before any other.
     fn open_matching_peripheral(
         &self,
         device_id: &DeviceId,
         dry_run: bool,
     ) -> Option<Box<dyn Peripheral>> {
-        let registry = build_registry();
         let sink: Arc<dyn PacketSink> = self.sink.clone();
-        let Ok(descriptors) = self.enumerator.enumerate() else {
+        let Ok(mut descriptors) = self.enumerator.enumerate() else {
             return None;
         };
+        let last_path = lock(&self.last_paths).get(device_id).cloned();
+        descriptors.sort_by_key(|d| Some(d.path.as_str()) != last_path.as_deref());
         for descriptor in &descriptors {
-            let Some(matched) = registry.match_interface(&descriptor.to_match_descriptor()) else {
+            let Some(matched) = self
+                .registry
+                .match_interface(&descriptor.to_match_descriptor())
+            else {
                 continue;
             };
             let Ok(transport) = self.enumerator.open_path(descriptor) else {
@@ -1537,6 +1547,7 @@ impl LiveHidService {
                 continue;
             };
             if peripheral.info().id == *device_id {
+                lock(&self.last_paths).insert(device_id.clone(), descriptor.path.clone());
                 return Some(peripheral);
             }
         }
@@ -1700,12 +1711,14 @@ impl PeripheralService for LiveHidService {
         state.unavailable.clear();
 
         let descriptors = self.enumerator.enumerate()?;
-        let registry = build_registry();
         let sink: Arc<dyn PacketSink> = self.sink.clone();
         let mut unopened = Vec::new();
 
         for descriptor in &descriptors {
-            let Some(matched) = registry.match_interface(&descriptor.to_match_descriptor()) else {
+            let Some(matched) = self
+                .registry
+                .match_interface(&descriptor.to_match_descriptor())
+            else {
                 continue;
             };
             state.attached.insert(descriptor.path.clone());
@@ -1743,6 +1756,7 @@ impl PeripheralService for LiveHidService {
             {
                 continue;
             }
+            lock(&self.last_paths).insert(peripheral.info().id.clone(), descriptor.path.clone());
             let snapshot = collect_snapshot(peripheral.as_mut());
             state.devices.push(LiveDevice {
                 peripheral: Some(peripheral),
@@ -1778,12 +1792,15 @@ impl PeripheralService for LiveHidService {
 
     fn changed_interfaces(&self) -> CoreResult<Option<BTreeSet<String>>> {
         let state = lock(&self.state);
-        let registry = build_registry();
         let attached: BTreeSet<String> = self
             .enumerator
             .enumerate()?
             .into_iter()
-            .filter(|d| registry.match_interface(&d.to_match_descriptor()).is_some())
+            .filter(|d| {
+                self.registry
+                    .match_interface(&d.to_match_descriptor())
+                    .is_some()
+            })
             .map(|d| d.path)
             .collect();
         Ok((attached != state.attached).then_some(attached))
@@ -2995,6 +3012,8 @@ mod tests {
     struct HotplugEnumerator {
         attached: Mutex<Vec<HidDeviceDescriptor>>,
         transports: Mutex<VecDeque<MockHidTransport>>,
+        scans: AtomicU64,
+        opened: Mutex<Vec<String>>,
     }
 
     impl HotplugEnumerator {
@@ -3005,10 +3024,16 @@ mod tests {
         fn push_handle(&self, transport: MockHidTransport) {
             lock(&self.transports).push_back(transport);
         }
+
+        /// Paths opened, or attempted, since the last call.
+        fn take_opened(&self) -> Vec<String> {
+            std::mem::take(&mut *lock(&self.opened))
+        }
     }
 
     impl HidEnumerator for HotplugEnumerator {
         fn enumerate(&self) -> TransportResult<Vec<HidDeviceDescriptor>> {
+            self.scans.fetch_add(1, Ordering::Relaxed);
             Ok(lock(&self.attached).clone())
         }
 
@@ -3016,6 +3041,7 @@ mod tests {
             &self,
             descriptor: &HidDeviceDescriptor,
         ) -> TransportResult<Box<dyn HidTransport>> {
+            lock(&self.opened).push(descriptor.path.clone());
             lock(&self.transports)
                 .pop_front()
                 .map(|t| Box::new(t) as Box<dyn HidTransport>)
@@ -3036,6 +3062,60 @@ mod tests {
             "mock://live/lamzu",
         )
         .with_strings(None, Some("LAMZU Atlantis".to_owned()), None)
+    }
+
+    /// A second Lamzu interface that sorts ahead of [`lamzu_descriptor`] in these tests.
+    fn other_lamzu_descriptor() -> HidDeviceDescriptor {
+        let mut descriptor = lamzu_descriptor();
+        descriptor.path = "mock://live/another-lamzu".to_owned();
+        descriptor
+    }
+
+    #[test]
+    fn live_service_refresh_enumerates_once_for_every_interface_it_opens() {
+        let enumerator = Arc::new(HotplugEnumerator::default());
+        enumerator.attach(&[&other_lamzu_descriptor(), &lamzu_descriptor()]);
+        let service = LiveHidService::with_enumerator(enumerator.clone());
+
+        service.refresh().unwrap();
+
+        assert_eq!(enumerator.take_opened().len(), 2);
+        assert_eq!(enumerator.scans.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn live_service_reconnect_tries_the_previous_path_before_any_other() {
+        let desc = lamzu_descriptor();
+        let other = other_lamzu_descriptor();
+        let enumerator = Arc::new(HotplugEnumerator::default());
+        enumerator.attach(&[&desc]);
+        enumerator.push_handle(MockHidTransport::new(desc.clone()));
+        let service = LiveHidService::with_enumerator(enumerator.clone());
+        service.set_dry_run(false);
+        let id = service.refresh().unwrap()[0].id().clone();
+        // The handle stops answering, so it is dropped and the next read reopens.
+        assert!(service.read_battery(&id).is_err());
+        enumerator.attach(&[&other, &desc]);
+        enumerator.take_opened();
+
+        // Nothing opens: the previous path goes first, then the rest are still tried.
+        assert!(service.read_battery(&id).is_err());
+        assert_eq!(
+            enumerator.take_opened(),
+            [desc.path.clone(), other.path.clone()]
+        );
+
+        // The previous path answers, so no other interface is touched.
+        let mut awake = MockHidTransport::new(desc.clone());
+        for (command, payload) in [
+            (atlantis::Command::ReadFirmwareVersion, [1, 0, 0, 0]),
+            (atlantis::Command::ReadBattery, [73, 0, 0x0F, 0xA0]),
+        ] {
+            push_lamzu_reply(&mut awake, command, &payload);
+        }
+        enumerator.push_handle(awake);
+        assert_eq!(service.read_battery(&id).unwrap().percentage, Some(73));
+        assert_eq!(enumerator.take_opened(), [desc.path]);
     }
 
     #[test]
