@@ -5,7 +5,7 @@
 //! bar lists [`DeviceDraft::pending`], and Apply sends [`DeviceDraft::setting_changes`] as one
 //! write job. Nothing reaches the device until the user applies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use agnoperiph_core::{
     Brightness, DebounceMs, DpiStage, KeyIndex, KeyboardConfigSnapshot, LiftOffDistance,
@@ -659,11 +659,14 @@ fn config_differences(
     out
 }
 
+/// Steps an undo history keeps; recording past this drops the oldest one.
+pub(crate) const MAX_UNDO_STEPS: usize = 100;
+
 /// Undo stack of whole-draft states. Edits with the same [`EditKey`] inside one open group
 /// (a slider drag) share one step.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DraftHistory {
-    undo: Vec<DeviceDraft>,
+    undo: VecDeque<DeviceDraft>,
     open_group: Option<EditKey>,
 }
 
@@ -672,7 +675,10 @@ impl DraftHistory {
     pub(crate) fn record(&mut self, before: &DeviceDraft, key: EditKey, coalesce: bool) {
         let continues = coalesce && key != EditKey::Bulk && self.open_group == Some(key);
         if !continues {
-            self.undo.push(before.clone());
+            if self.undo.len() == MAX_UNDO_STEPS {
+                self.undo.pop_front();
+            }
+            self.undo.push_back(before.clone());
         }
         self.open_group = (coalesce && key != EditKey::Bulk).then_some(key);
     }
@@ -683,7 +689,7 @@ impl DraftHistory {
 
     pub(crate) fn pop(&mut self) -> Option<DeviceDraft> {
         self.open_group = None;
-        self.undo.pop()
+        self.undo.pop_back()
     }
 
     pub(crate) fn can_undo(&self) -> bool {
@@ -864,5 +870,25 @@ mod tests {
         assert!(history.pop().is_some());
         assert!(history.pop().is_none());
         assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn history_drops_the_oldest_step_past_the_limit() {
+        let step = |i: usize| {
+            let travel = t(u16::try_from(i).unwrap());
+            DeviceDraft {
+                deadzones: Some((travel, travel)),
+                ..DeviceDraft::default()
+            }
+        };
+        let mut history = DraftHistory::default();
+        for i in 0..MAX_UNDO_STEPS + 5 {
+            history.record(&step(i), EditKey::Bulk, false);
+        }
+        assert_eq!(history.undo.len(), MAX_UNDO_STEPS);
+        for i in (5..MAX_UNDO_STEPS + 5).rev() {
+            assert_eq!(history.pop(), Some(step(i)));
+        }
+        assert!(history.pop().is_none());
     }
 }

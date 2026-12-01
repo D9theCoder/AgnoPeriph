@@ -1,6 +1,8 @@
 //! Keybind remapping: the board per layer, what the selected key sends (with undo, redo and
 //! restore), and a searchable list of everything it can be set to.
 
+use std::collections::VecDeque;
+
 use agnoperiph_core::{DeviceInfo, KeyCode, KeyIndex};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
@@ -15,6 +17,7 @@ use gpui_kit::*;
 use crate::app::AgnoPeriphApp;
 use crate::backend::{DeviceSnapshot, KeymapState, SettingChange, offers_atk_keycodes};
 use crate::design::{KEY_FONT, dp, tokens};
+use crate::draft::MAX_UNDO_STEPS;
 use crate::key_matrix::{self, BOARD_WIDTH, KeyContent, KeyFace, KeyTone};
 use crate::keycodes::{
     EXTRA_KEYS, ExtraKey, ExtraKeyGroup, HID_KEYS, KeyGroup, keycode_name, matches_search,
@@ -84,11 +87,21 @@ pub(crate) struct KeymapUi {
     pub(crate) layer: u8,
     pub(crate) picker: PickerTab,
     pub(crate) search: SharedString,
-    undo: Vec<KeymapEdit>,
-    redo: Vec<KeymapEdit>,
+    undo: VecDeque<KeymapEdit>,
+    redo: VecDeque<KeymapEdit>,
 }
 
 impl KeymapUi {
+    /// Records a new remap. Undo and redo only move entries between the two stacks, so
+    /// capping here bounds both.
+    fn record(&mut self, edit: KeymapEdit) {
+        if self.undo.len() == MAX_UNDO_STEPS {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(edit);
+        self.redo.clear();
+    }
+
     /// Drops undo / redo history; a re-read keymap may no longer match it.
     pub(crate) fn clear_history(&mut self) {
         self.undo.clear();
@@ -137,13 +150,12 @@ impl AgnoPeriphApp {
         if before == code {
             return;
         }
-        self.keymap_ui.undo.push(KeymapEdit {
+        self.keymap_ui.record(KeymapEdit {
             layer,
             key,
             before,
             after: code,
         });
-        self.keymap_ui.redo.clear();
         self.apply_change(SettingChange::KeyBinding { layer, key, code }, cx);
     }
 
@@ -151,8 +163,8 @@ impl AgnoPeriphApp {
         if self.is_busy() || self.is_loading() {
             return;
         }
-        if let Some(edit) = self.keymap_ui.undo.pop() {
-            self.keymap_ui.redo.push(edit);
+        if let Some(edit) = self.keymap_ui.undo.pop_back() {
+            self.keymap_ui.redo.push_back(edit);
             self.apply_change(
                 SettingChange::KeyBinding {
                     layer: edit.layer,
@@ -168,8 +180,8 @@ impl AgnoPeriphApp {
         if self.is_busy() || self.is_loading() {
             return;
         }
-        if let Some(edit) = self.keymap_ui.redo.pop() {
-            self.keymap_ui.undo.push(edit);
+        if let Some(edit) = self.keymap_ui.redo.pop_back() {
+            self.keymap_ui.undo.push_back(edit);
             self.apply_change(
                 SettingChange::KeyBinding {
                     layer: edit.layer,
@@ -933,4 +945,31 @@ fn key_chip(
                 .on_click(cx.listener(move |this, _, _, cx| this.assign_key(code, cx))),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    // No glob import: it would bring in `gpui_kit::test`, which shadows `#[test]`.
+    use agnoperiph_core::{KeyCode, KeyIndex};
+
+    use super::{KeymapEdit, KeymapUi};
+    use crate::draft::MAX_UNDO_STEPS;
+
+    #[test]
+    fn keymap_history_drops_the_oldest_remap_past_the_limit() {
+        let edit = |i: usize| KeymapEdit {
+            layer: 0,
+            key: KeyIndex::new(u16::try_from(i).unwrap()),
+            before: KeyCode::TRANSPARENT,
+            after: KeyCode::standard(4),
+        };
+        let mut ui = KeymapUi::default();
+        for i in 0..MAX_UNDO_STEPS + 5 {
+            ui.record(edit(i));
+        }
+        assert_eq!(ui.undo.len(), MAX_UNDO_STEPS);
+        assert_eq!(ui.undo.front(), Some(&edit(5)));
+        assert_eq!(ui.undo.back(), Some(&edit(MAX_UNDO_STEPS + 4)));
+        assert!(ui.redo.is_empty());
+    }
 }
