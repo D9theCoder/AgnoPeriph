@@ -554,6 +554,8 @@ impl AgnoPeriphApp {
         self.watch_window_visibility(window, cx);
         self.tester.clear_error();
         self.update_live_polling(cx);
+        // Nothing synced while there was no window; catch up on `Fn` edits.
+        self.sync_hardware_now(cx);
         cx.notify();
     }
 
@@ -1031,6 +1033,19 @@ impl AgnoPeriphApp {
             return;
         };
         self.in_flight = Some(job.origin.clone());
+        match job.origin {
+            // Its writes are worked out only now, from what the keyboard holds.
+            JobOrigin::ProfileSwitch {
+                slot,
+                is_software: true,
+                ..
+            } => self.start_software_switch(job, slot, cx),
+            _ => self.run_job(job, cx),
+        }
+    }
+
+    /// Writes `job`, which already holds the queue's single in-flight slot.
+    pub(crate) fn run_job(&self, job: WriteJob, cx: &mut Context<Self>) {
         let service = self.service.clone();
         let WriteJob {
             device,
@@ -1050,7 +1065,7 @@ impl AgnoPeriphApp {
     }
 
     #[allow(clippy::type_complexity)]
-    fn finish_job(
+    pub(crate) fn finish_job(
         &mut self,
         device: &DeviceId,
         origin: &JobOrigin,
@@ -1059,6 +1074,8 @@ impl AgnoPeriphApp {
     ) {
         self.in_flight = None;
         let has_failed = failure.is_some();
+        // A software switch whose preset already matches the keyboard writes nothing.
+        let has_written = last.is_some() || has_failed;
         self.sync_packets();
         if let Some(snapshot) = last {
             let needs_reconnect = snapshot
@@ -1075,7 +1092,7 @@ impl AgnoPeriphApp {
         }
         match failure {
             None => {
-                if !origin.is_background() {
+                if has_written && !origin.is_background() {
                     self.banner = None;
                 }
                 self.finish_origin(device, origin, cx);
@@ -1095,7 +1112,7 @@ impl AgnoPeriphApp {
             self.pending_targets.remove(device.as_str());
             self.maybe_flush_switch_notification(cx);
             if let Some(timing) = self.switch_timing.as_mut() {
-                timing.writes += 1;
+                timing.writes += usize::from(has_written);
                 timing.failed += usize::from(has_failed);
             }
             self.finish_switch_timing();
@@ -1129,7 +1146,7 @@ impl AgnoPeriphApp {
         .detach();
     }
 
-    fn store_snapshot(&mut self, snapshot: DeviceSnapshot) {
+    pub(crate) fn store_snapshot(&mut self, snapshot: DeviceSnapshot) {
         self.renormalize_parked_draft(&snapshot);
         if let Some(slot) = self.devices.iter_mut().find(|d| d.id() == snapshot.id()) {
             *slot = snapshot;
@@ -1635,9 +1652,10 @@ impl AgnoPeriphApp {
 
     /// Runs one lightweight read-only check for direct onboard hardware edits (such as
     /// `Fn + RGB` lighting or Win Lock toggles on wired keyboards) and auto-saves any
-    /// detected change into the active software preset.
+    /// detected change into the active software preset. Does nothing without a window.
     pub fn sync_hardware_now(&mut self, cx: &mut Context<Self>) {
-        if self.syncing_hardware
+        if !self.has_window()
+            || self.syncing_hardware
             || self.is_loading
             || self.has_pending_writes()
             || self.is_calibrating()
@@ -1804,10 +1822,6 @@ impl AgnoPeriphApp {
                 self.pending_targets.insert(key);
                 self.queue.push_back(job);
                 changed = true;
-            } else {
-                self.record_auto_switch(&device, slot);
-                self.applied_targets.insert(key, slot);
-                changed = true;
             }
         }
         self.maybe_flush_switch_notification(cx);
@@ -1917,52 +1931,28 @@ impl AgnoPeriphApp {
             .map(|sw| sw.active_slot)
     }
 
-    /// Builds the job that activates `slot` on `device`, or `None` when nothing needs writing.
+    /// Builds the job that activates `slot` on `device`.
     ///
-    /// For software-profile keyboards (e.g. ATK RS7), automatically saves the currently active
-    /// slot's live state before switching away and computes a full diff (including clearing any
-    /// SOCD/RS/DKS/MT/TGL bindings not present in the target preset).
+    /// A host-managed switch (ATK RS7) gets its writes when it starts, see
+    /// [`Self::start_software_switch`].
     pub(crate) fn profile_switch_job(
-        &mut self,
+        &self,
         device: &DeviceId,
         slot: u8,
         is_automatic: bool,
     ) -> Option<WriteJob> {
-        let snapshot = self.device(device)?.clone();
-        if snapshot.profiles.is_some() {
-            return Some(WriteJob {
-                device: device.clone(),
-                changes: vec![SettingChange::Profile(ProfileSlot::new(slot))],
-                origin: JobOrigin::ProfileSwitch {
-                    slot,
-                    is_software: false,
-                    is_automatic,
-                },
-            });
-        }
-        let current_active = self.config.ensure_software_profiles(device).active_slot;
-        if current_active != slot {
-            self.snapshot_active_software_preset(device);
-        }
-        let preset = self
-            .config
-            .ensure_software_profiles(device)
-            .slots
-            .iter()
-            .find(|s| s.slot == slot)
-            .map_or_default(|s| s.saved.clone());
-        let changes = profile_bar::preset_changes_for(&preset, &snapshot);
-        if changes.is_empty() {
-            self.config.ensure_software_profiles(device).active_slot = slot;
-            self.save_config();
-            return None;
-        }
+        let is_software = self.device(device)?.profiles.is_none();
+        let changes = if is_software {
+            Vec::new()
+        } else {
+            vec![SettingChange::Profile(ProfileSlot::new(slot))]
+        };
         Some(WriteJob {
             device: device.clone(),
             changes,
             origin: JobOrigin::ProfileSwitch {
                 slot,
-                is_software: true,
+                is_software,
                 is_automatic,
             },
         })

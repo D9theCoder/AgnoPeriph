@@ -862,6 +862,15 @@ impl PeripheralService for MockPeripheralService {
             Ok(None)
         }
     }
+
+    fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        self.sync_hardware_state(device)?;
+        Ok(lock(&self.state)
+            .devices
+            .iter()
+            .find(|d| d.presented.info.id == *device && !d.presented.is_preview)
+            .map(|d| d.presented.clone()))
+    }
 }
 
 fn lamzu_descriptor() -> HidDeviceDescriptor {

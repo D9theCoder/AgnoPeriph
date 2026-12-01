@@ -391,10 +391,17 @@ pub trait PeripheralService: Send + Sync {
     /// Lightweight read-only sync for settings users can change directly on hardware
     /// (RGB lighting, keyboard toggles like Win Lock / Mac mode, and active onboard profile).
     ///
-    /// Returns `Ok(Some(snapshot))` only when hardware state changed from the cached snapshot.
+    /// Returns `Ok(Some(snapshot))` only when hardware state changed from the cached snapshot,
+    /// and an error when the handle had gone stale and was dropped.
     fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
         let _ = device;
         Ok(None)
+    }
+
+    /// Like [`Self::sync_hardware_state`], but returns the synced snapshot even when it did
+    /// not change, for a caller that may have missed an earlier change.
+    fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        self.sync_hardware_state(device)
     }
 
     fn apply_pointer_settings(
@@ -1652,6 +1659,43 @@ impl LiveHidService {
             Err(err) => Err(err),
         }
     }
+
+    /// Syncs the cached snapshot with the device's onboard settings and returns it with
+    /// whether it changed. `None` when there is nothing to read from.
+    fn sync_onboard_state(&self, device: &DeviceId) -> CoreResult<Option<(DeviceSnapshot, bool)>> {
+        let mut state = lock(&self.state);
+        let dry_run = state.dry_run;
+        let target_ix = state
+            .devices
+            .iter()
+            .position(|d| d.snapshot.info.id == *device)
+            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
+        if state.devices[target_ix].snapshot.is_preview {
+            return Ok(None);
+        }
+        if state.devices[target_ix].peripheral.is_none() {
+            let Some(fresh) = self.open_matching_peripheral(device, dry_run) else {
+                return Ok(None);
+            };
+            state.devices[target_ix].peripheral = Some(fresh);
+        }
+
+        let target = &mut state.devices[target_ix];
+        let peripheral = target
+            .peripheral
+            .as_deref_mut()
+            .expect("checked Some above");
+        // Committed only as a whole, so a change read before a failure is reported again.
+        let mut next = target.snapshot.clone();
+        if let Err(err) = read_onboard_state(peripheral, &mut next) {
+            // Drop the stale handle so the next check reopens it.
+            target.peripheral = None;
+            return Err(err);
+        }
+        let has_changed = next != target.snapshot;
+        target.snapshot.clone_from(&next);
+        Ok(Some((next, has_changed)))
+    }
 }
 
 /// Returns `true` when an error message indicates the USB HID handle disconnected
@@ -1682,6 +1726,77 @@ fn is_temporary_open_failure(err: &CoreError, specificity: u8) -> bool {
 
 fn is_recoverable_live_error(err: &CoreError) -> bool {
     matches!(err, CoreError::NotConnected(_)) || is_disconnect_message(&err.to_string())
+}
+
+/// Keeps a successful read and skips a failed feature, but passes on the error of a stale
+/// handle.
+fn unless_stale<T>(read: CoreResult<T>) -> CoreResult<Option<T>> {
+    match read {
+        Err(err) if is_recoverable_live_error(&err) => Err(err),
+        read => Ok(read.ok()),
+    }
+}
+
+/// Reads into `next` the settings users can change on the device itself.
+fn read_onboard_state(
+    peripheral: &mut dyn Peripheral,
+    next: &mut DeviceSnapshot,
+) -> CoreResult<()> {
+    if let Some(rgb) = peripheral.as_rgb_mut() {
+        let capabilities = rgb.rgb_capabilities();
+        if let Some(snapshot) = unless_stale(rgb.read_rgb_state())? {
+            next.rgb = Some(RgbState {
+                capabilities,
+                snapshot,
+            });
+        }
+    }
+
+    if let Some(kc) = peripheral.as_keyboard_config_mut() {
+        let capabilities = kc.keyboard_config_capabilities();
+        if let Some(snapshot) = unless_stale(kc.read_keyboard_config())? {
+            next.keyboard_config = Some(KeyboardConfigState {
+                capabilities,
+                snapshot,
+            });
+        }
+    }
+
+    let previous_profiles = next.profiles.clone();
+    if let Some(pr) = peripheral.as_profiles_mut() {
+        let capabilities = pr.profile_capabilities();
+        if let Some(snapshot) = unless_stale(pr.read_profile_state())? {
+            next.profiles = Some(ProfileState {
+                capabilities,
+                snapshot,
+            });
+        }
+    }
+    if next.profiles == previous_profiles {
+        return Ok(());
+    }
+
+    if let Some(pointer) = peripheral.as_pointer_mut() {
+        let capabilities = pointer.pointer_capabilities();
+        if let Some(snapshot) = unless_stale(pointer.read_pointer_state())? {
+            next.pointer = Some(PointerState {
+                capabilities,
+                snapshot,
+            });
+        }
+    }
+
+    // Macros may be stored per profile, and a pointer write no longer reads them back.
+    if let Some(macros) = peripheral.as_macros_mut() {
+        let capabilities = macros.macro_capabilities();
+        if let Some(slots) = unless_stale(macros.read_macros())? {
+            next.macros = Some(MacroState {
+                capabilities,
+                slots,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn has_disconnect_warning(snapshot: &DeviceSnapshot) -> bool {
@@ -2281,98 +2396,15 @@ impl PeripheralService for LiveHidService {
     }
 
     fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
-        let mut state = lock(&self.state);
-        let dry_run = state.dry_run;
-        let target_ix = state
-            .devices
-            .iter()
-            .position(|d| d.snapshot.info.id == *device)
-            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
-        if state.devices[target_ix].snapshot.is_preview {
-            return Ok(None);
-        }
-        if state.devices[target_ix].peripheral.is_none() {
-            let Some(fresh) = self.open_matching_peripheral(device, dry_run) else {
-                return Ok(None);
-            };
-            state.devices[target_ix].peripheral = Some(fresh);
-        }
+        Ok(self
+            .sync_onboard_state(device)?
+            .and_then(|(snapshot, has_changed)| has_changed.then_some(snapshot)))
+    }
 
-        let target = &mut state.devices[target_ix];
-        let peripheral = target
-            .peripheral
-            .as_deref_mut()
-            .expect("checked Some above");
-
-        let next = &mut target.snapshot;
-        let mut changed = false;
-
-        if let Some(rgb) = peripheral.as_rgb_mut() {
-            let capabilities = rgb.rgb_capabilities();
-            if let Ok(snapshot) = rgb.read_rgb_state() {
-                let updated = RgbState {
-                    capabilities,
-                    snapshot,
-                };
-                if next.rgb.as_ref() != Some(&updated) {
-                    next.rgb = Some(updated);
-                    changed = true;
-                }
-            }
-        }
-
-        if let Some(kc) = peripheral.as_keyboard_config_mut() {
-            let capabilities = kc.keyboard_config_capabilities();
-            if let Ok(snapshot) = kc.read_keyboard_config() {
-                let updated = KeyboardConfigState {
-                    capabilities,
-                    snapshot,
-                };
-                if next.keyboard_config.as_ref() != Some(&updated) {
-                    next.keyboard_config = Some(updated);
-                    changed = true;
-                }
-            }
-        }
-
-        let mut profile_changed = false;
-        if let Some(pr) = peripheral.as_profiles_mut() {
-            let capabilities = pr.profile_capabilities();
-            if let Ok(snapshot) = pr.read_profile_state() {
-                let updated = ProfileState {
-                    capabilities,
-                    snapshot,
-                };
-                if next.profiles.as_ref() != Some(&updated) {
-                    profile_changed = true;
-                    next.profiles = Some(updated);
-                    changed = true;
-                }
-            }
-        }
-
-        if profile_changed && let Some(pointer) = peripheral.as_pointer_mut() {
-            let capabilities = pointer.pointer_capabilities();
-            if let Ok(snapshot) = pointer.read_pointer_state() {
-                next.pointer = Some(PointerState {
-                    capabilities,
-                    snapshot,
-                });
-            }
-        }
-
-        // Macros may be stored per profile, and a pointer write no longer reads them back.
-        if profile_changed && let Some(macros) = peripheral.as_macros_mut() {
-            let capabilities = macros.macro_capabilities();
-            if let Ok(slots) = macros.read_macros() {
-                next.macros = Some(MacroState {
-                    capabilities,
-                    slots,
-                });
-            }
-        }
-
-        Ok(changed.then(|| next.clone()))
+    fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        Ok(self
+            .sync_onboard_state(device)?
+            .map(|(snapshot, _)| snapshot))
     }
 }
 
@@ -2744,6 +2776,81 @@ mod tests {
         assert!(!lines[1].contains(" tx=0 "), "{}", lines[1]);
     }
 
+    /// The two replies of one RS7 lighting read.
+    fn push_rs7_lighting(mock: &mut MockHidTransport, color: RgbColor, brightness: u8) {
+        // 1. Backlight RGB (0x08 0x41)
+        let mut rgb = vec![0u8; atk::RS7_PAYLOAD_LEN];
+        rgb[0] = atk::cmd::LIGHTING_GET_VALUE;
+        rgb[2] = 2;
+        rgb[5] = color.r;
+        rgb[6] = color.g;
+        rgb[7] = color.b;
+        rgb[8] = brightness;
+        mock.push_input_response(rgb);
+
+        // 2. Logo Light (0x02 0x96 0x21)
+        let mut logo = vec![0u8; atk::RS7_PAYLOAD_LEN];
+        logo[0] = atk::cmd::GET_KEYBOARD_VALUE;
+        logo[3] = 3;
+        logo[5] = 120;
+        logo[7] = RgbColor::WHITE.r;
+        logo[8] = RgbColor::WHITE.g;
+        logo[9] = RgbColor::WHITE.b;
+        mock.push_input_response(logo);
+    }
+
+    /// The four replies of one RS7 keyboard config read: feature flags, anti-accidental,
+    /// game mode and report rate.
+    fn push_rs7_keyboard_config(mock: &mut MockHidTransport) {
+        let mut feat = vec![0u8; atk::RS7_PAYLOAD_LEN];
+        feat[0] = atk::cmd::GET_KEYBOARD_VALUE;
+        feat[7] = 1;
+        mock.push_input_response(feat);
+        for _ in 0..2 {
+            let mut cfg = vec![0u8; atk::RS7_PAYLOAD_LEN];
+            cfg[0] = atk::cmd::GET_KEYBOARD_VALUE;
+            mock.push_input_response(cfg);
+        }
+        let mut rr = vec![0u8; atk::RS7_PAYLOAD_LEN];
+        rr[0] = atk::cmd::GET_KEYBOARD_VALUE;
+        rr[3] = 8;
+        mock.push_input_response(rr);
+    }
+
+    #[test]
+    fn live_service_sync_drops_a_timed_out_handle_and_reopens_it_later() {
+        let desc = rs7_descriptor();
+        let red = RgbColor::new(0xFF, 0x10, 0x20);
+        let mut stalling = MockHidTransport::new(desc.clone());
+        push_rs7_open(&mut stalling);
+        push_rs7_snapshot(&mut stalling, 120);
+        // The lighting answers with a change, then the keyboard goes quiet.
+        push_rs7_lighting(&mut stalling, red, 60);
+        let mut reopened = MockHidTransport::new(desc.clone());
+        push_rs7_open(&mut reopened);
+        push_rs7_lighting(&mut reopened, red, 60);
+        push_rs7_keyboard_config(&mut reopened);
+
+        let enumerator = Arc::new(ScriptedEnumerator::new(desc, vec![stalling, reopened]));
+        let service = LiveHidService::with_enumerator_and_mode(enumerator, false);
+        let id = service.refresh().unwrap()[0].id().clone();
+
+        assert!(matches!(
+            service.sync_hardware_state(&id),
+            Err(CoreError::NotConnected(_))
+        ));
+        assert!(lock(&service.state).devices[0].peripheral.is_none());
+
+        // The change read before the timeout was not committed, so it is still reported.
+        let updated = service
+            .sync_hardware_state(&id)
+            .unwrap()
+            .expect("the reopened handle must report the lighting change");
+        let zone0 = &updated.rgb.as_ref().unwrap().snapshot.zones[0];
+        assert_eq!(zone0.brightness.percent(), 60);
+        assert!(lock(&service.state).devices[0].peripheral.is_some());
+    }
+
     #[test]
     fn live_service_sync_hardware_state_detects_onboard_rgb_change_with_lightweight_queries() {
         let desc = rs7_descriptor();
@@ -2751,48 +2858,12 @@ mod tests {
         push_rs7_open(&mut live_transport);
         push_rs7_snapshot(&mut live_transport, 120);
 
-        let push_lightweight_sync =
-            |mock: &mut MockHidTransport, color: RgbColor, brightness: u8| {
-                // 1. Backlight RGB (0x08 0x41)
-                let mut rgb = vec![0u8; atk::RS7_PAYLOAD_LEN];
-                rgb[0] = atk::cmd::LIGHTING_GET_VALUE;
-                rgb[2] = 2;
-                rgb[5] = color.r;
-                rgb[6] = color.g;
-                rgb[7] = color.b;
-                rgb[8] = brightness;
-                mock.push_input_response(rgb);
-
-                // 2. Logo Light (0x02 0x96 0x21)
-                let mut logo = vec![0u8; atk::RS7_PAYLOAD_LEN];
-                logo[0] = atk::cmd::GET_KEYBOARD_VALUE;
-                logo[3] = 3;
-                logo[5] = 120;
-                logo[7] = RgbColor::WHITE.r;
-                logo[8] = RgbColor::WHITE.g;
-                logo[9] = RgbColor::WHITE.b;
-                mock.push_input_response(logo);
-
-                // 3..6. Keyboard Config (feature flags, anti-accidental, game mode, report rate)
-                let mut feat = vec![0u8; atk::RS7_PAYLOAD_LEN];
-                feat[0] = atk::cmd::GET_KEYBOARD_VALUE;
-                feat[7] = 1;
-                mock.push_input_response(feat);
-                for _ in 0..2 {
-                    let mut cfg = vec![0u8; atk::RS7_PAYLOAD_LEN];
-                    cfg[0] = atk::cmd::GET_KEYBOARD_VALUE;
-                    mock.push_input_response(cfg);
-                }
-                let mut rr = vec![0u8; atk::RS7_PAYLOAD_LEN];
-                rr[0] = atk::cmd::GET_KEYBOARD_VALUE;
-                rr[3] = 8;
-                mock.push_input_response(rr);
-            };
-
         // First sync: unchanged (still white @ 80%) -> returns Ok(None).
-        push_lightweight_sync(&mut live_transport, RgbColor::WHITE, 80);
+        push_rs7_lighting(&mut live_transport, RgbColor::WHITE, 80);
+        push_rs7_keyboard_config(&mut live_transport);
         // Second sync: user pressed Fn+RGB directly on keyboard -> red @ 60% -> returns Ok(Some).
-        push_lightweight_sync(&mut live_transport, RgbColor::new(0xFF, 0x10, 0x20), 60);
+        push_rs7_lighting(&mut live_transport, RgbColor::new(0xFF, 0x10, 0x20), 60);
+        push_rs7_keyboard_config(&mut live_transport);
 
         let enumerator = Arc::new(ScriptedEnumerator::new(desc, vec![live_transport]));
         let service = LiveHidService::with_enumerator_and_mode(enumerator, false);

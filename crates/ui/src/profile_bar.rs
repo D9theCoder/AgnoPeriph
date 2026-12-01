@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agnoperiph_core::{DeviceId, ExportedProfile, KeyIndex, ProfileSlot};
+use agnoperiph_core::{CoreError, DeviceId, ExportedProfile, KeyIndex, ProfileSlot};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -23,8 +23,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{AfterApply, AgnoPeriphApp};
-use crate::backend::{ActuationTarget, DeviceSnapshot, SettingChange};
+use crate::app::{AfterApply, AgnoPeriphApp, WriteJob};
+use crate::backend::{ActuationTarget, ApplyError, DeviceSnapshot, SettingChange};
 use crate::design::dp;
 use crate::draft::EditKey;
 use crate::game_profiles::SavedKeyboardPreset;
@@ -370,6 +370,72 @@ impl AgnoPeriphApp {
         } else {
             cx.emit(crate::tray_model::TrayChanged);
             cx.notify();
+        }
+    }
+
+    /// Reads the keyboard, then switches it to the host-managed `slot`, so that `Fn` edits
+    /// made since the last sync are saved into the outgoing preset.
+    pub(crate) fn start_software_switch(
+        &mut self,
+        job: WriteJob,
+        slot: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.service.clone();
+        let device = job.device.clone();
+        let revision = self.revision();
+        cx.spawn(async move |this, cx| {
+            let current = cx
+                .background_spawn(async move {
+                    // A failed read drops a stale handle, so one more try reopens it.
+                    service
+                        .read_hardware_state(&device)
+                        .or_else(|_| service.read_hardware_state(&device))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A refresh since then holds newer values than this read.
+                if let Ok(Some(snapshot)) = current
+                    && revision == this.revision()
+                {
+                    this.store_snapshot(snapshot);
+                }
+                this.write_software_switch(job, slot, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Saves the outgoing preset and writes what turns the keyboard into `slot`.
+    fn write_software_switch(&mut self, mut job: WriteJob, slot: u8, cx: &mut Context<Self>) {
+        if self.device(&job.device).is_none() {
+            let gone = CoreError::DeviceNotFound(job.device.to_string());
+            let failure = Some((0, 1, ApplyError::rejected(gone)));
+            self.finish_job(&job.device, &job.origin, (None, failure), cx);
+            return;
+        }
+        if self
+            .config
+            .ensure_software_profiles(&job.device)
+            .active_slot
+            != slot
+        {
+            self.snapshot_active_software_preset(&job.device);
+        }
+        let preset = self
+            .config
+            .ensure_software_profiles(&job.device)
+            .slots
+            .iter()
+            .find(|s| s.slot == slot)
+            .map_or_default(|s| s.saved.clone());
+        job.changes = self
+            .device(&job.device)
+            .map_or_else(Vec::new, |current| preset_changes_for(&preset, current));
+        if job.changes.is_empty() {
+            self.finish_job(&job.device, &job.origin, (None, None), cx);
+        } else {
+            self.run_job(job, cx);
         }
     }
 

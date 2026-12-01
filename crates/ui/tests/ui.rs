@@ -3552,6 +3552,141 @@ fn hardware_sync_detects_direct_keyboard_rgb_and_auto_saves_to_active_preset(
 }
 
 #[gpui_kit::test]
+fn hardware_sync_stops_while_the_window_is_closed(cx: &mut TestAppContext) {
+    use agnoperiph::app::HARDWARE_SYNC_INTERVAL;
+
+    struct CountingSync {
+        inner: MockPeripheralService,
+        syncs: Arc<AtomicUsize>,
+    }
+
+    impl PeripheralService for CountingSync {
+        fn is_dry_run(&self) -> bool {
+            self.inner.is_dry_run()
+        }
+
+        fn set_dry_run(&self, dry_run: bool) {
+            self.inner.set_dry_run(dry_run);
+        }
+
+        fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+            self.inner.refresh()
+        }
+
+        fn apply(
+            &self,
+            device: &DeviceId,
+            change: SettingChange,
+        ) -> Result<DeviceSnapshot, ApplyError> {
+            self.inner.apply(device, change)
+        }
+
+        fn packet_log(&self) -> Vec<PacketTraceEntry> {
+            self.inner.packet_log()
+        }
+
+        fn clear_packet_log(&self) {
+            self.inner.clear_packet_log();
+        }
+
+        fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+            self.syncs.fetch_add(1, Ordering::Relaxed);
+            self.inner.sync_hardware_state(device)
+        }
+    }
+
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let service = CountingSync {
+        inner: MockPeripheralService::new(),
+        syncs: syncs.clone(),
+    };
+    let options = AppOptions::default().with_hardware_watcher(true);
+    let (handle, app) = open_app_with(cx, service, options);
+    let wait = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            cx.executor().advance_clock(HARDWARE_SYNC_INTERVAL);
+            settle(cx, handle);
+        }
+    };
+
+    wait(cx);
+    assert!(syncs.load(Ordering::Relaxed) > 0);
+
+    app.update(cx, AgnoPeriphApp::detach_window);
+    settle(cx, handle);
+    let closed = syncs.load(Ordering::Relaxed);
+    wait(cx);
+    assert_eq!(syncs.load(Ordering::Relaxed), closed);
+
+    // Opening the window syncs at once, without waiting for the next interval.
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.attach_window(window, cx));
+    })
+    .unwrap();
+    settle(cx, handle);
+    assert!(syncs.load(Ordering::Relaxed) > closed);
+}
+
+#[gpui_kit::test]
+fn fn_edits_made_in_the_tray_are_saved_into_the_outgoing_preset(cx: &mut TestAppContext) {
+    use agnoperiph::game_profiles::{AppConfig, GameProfile};
+
+    let service = Arc::new(MockPeripheralService::new());
+    service.set_dry_run(false);
+    let mut config = AppConfig::default();
+    let mut game = GameProfile::new("cs2", "CS2", "cs2.exe", r"C:\Games\cs2.exe");
+    game.device_targets
+        .insert(keyboard().as_str().to_owned(), 1);
+    config.upsert_game_profile(game);
+    config
+        .default_targets
+        .insert(keyboard().as_str().to_owned(), 0);
+    let options = AppOptions::default()
+        .with_config(config)
+        .with_hardware_watcher(true);
+    let (handle, app) = open_shared_app(cx, service.clone(), options);
+    app.update(cx, AgnoPeriphApp::detach_window);
+
+    // Fn + RGB pressed on the keyboard while AgnoPeriph sits in the tray.
+    let fn_edit = |id: u8| {
+        let effect = RgbEffect::Preset {
+            id,
+            color: RgbColor::new(0xFF, 0x20, 0x40),
+            speed: 140,
+            colorful: false,
+        };
+        service.simulate_hardware_change(&keyboard(), |snap| {
+            snap.rgb.as_mut().unwrap().snapshot.zones[0].effect = effect;
+        });
+        effect
+    };
+    let saved_effect = |cx: &mut TestAppContext, slot: usize| {
+        cx.update(|cx| {
+            app.read(cx).config().software_profiles[keyboard().as_str()].slots[slot]
+                .saved
+                .rgb_zones[0]
+                .effect
+        })
+    };
+
+    let desktop = fn_edit(13);
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(1));
+    assert_eq!(saved_effect(cx, 0), desktop);
+
+    // A sync whose result never reached the app must not hide the next edit.
+    let in_game = fn_edit(8);
+    service.sync_hardware_state(&keyboard()).unwrap();
+    app.update(cx, |app, cx| app.handle_running_exes(&HashSet::new(), cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(0));
+    assert_eq!(saved_effect(cx, 1), in_game);
+    assert_eq!(zone_effect(&keyboard_snapshot(cx, &app), 0), desktop);
+}
+
+#[gpui_kit::test]
 fn copy_diagnostics_writes_device_state_error_and_hid_trace_to_clipboard(cx: &mut TestAppContext) {
     let (handle, _app) = open_app(cx, MockPeripheralService::new());
 
