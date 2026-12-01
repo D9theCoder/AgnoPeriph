@@ -67,10 +67,15 @@ impl TimingLog {
 
     /// Starts timing `op`. The line is written when the returned span is dropped.
     pub fn span<'a>(&self, op: &'static str) -> Span<'a> {
+        self.span_since(op, Instant::now())
+    }
+
+    /// Like [`Self::span`], for an operation that began at `started`.
+    pub fn span_since<'a>(&self, op: &'static str, started: Instant) -> Span<'a> {
         Span {
             log: self.clone(),
             op,
-            started: Instant::now(),
+            started,
             fields: String::new(),
             frames: None,
         }

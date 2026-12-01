@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agnoperiph_core::{
     BatteryStatus, ConnectionKind, CoreError, CoreResult, DeviceId, KeyIndex, ProfileSlot,
@@ -53,6 +53,9 @@ use crate::{
 
 /// How often the process watcher looks for configured games.
 pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// How long a foreground change waits before the process check it asks for, so that a burst
+/// such as alt-tabbing through windows is checked once.
+pub const FOREGROUND_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How often wired peripherals are checked for direct onboard edits (e.g. `Fn + RGB`, Win Lock).
 pub const HARDWARE_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// The wait before asking again for a full read that couldn't run yet.
@@ -128,7 +131,12 @@ pub(crate) enum JobOrigin {
         slot: u8,
         is_software: bool,
         is_automatic: bool,
+        /// When the process check that asked for an automatic switch saw the game change.
+        detected: Option<Instant>,
     },
+    /// The full read a profile switch left out. It writes nothing, but holds its device like
+    /// a write so that nothing acts on the unconfirmed values.
+    ReadBack,
     /// Starts a calibration run; marks calibration active only once the write succeeds.
     CalibrationStart,
     /// Periodic calibration progress read; never marks the window busy.
@@ -146,6 +154,13 @@ pub(crate) struct WriteJob {
     pub(crate) device: DeviceId,
     pub(crate) changes: Vec<SettingChange>,
     pub(crate) origin: JobOrigin,
+}
+
+/// Why the process watcher looks again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchSignal {
+    Poll,
+    Foreground,
 }
 
 /// Batches per-device automatic preset switches from one game launch/exit into one notification.
@@ -456,6 +471,11 @@ pub struct AgnoPeriphApp {
     pub(crate) auto_switch_note: Option<SharedString>,
     timing: TimingLog,
     switch_timing: Option<SwitchTiming>,
+    /// When the last game change was detected.
+    game_detected: Option<Instant>,
+    /// The detection each device's last logged switch answered.
+    switch_logged: BTreeMap<DeviceId, Instant>,
+    process_checks: usize,
     load_timing: LoadTiming,
     pub(crate) calibration: calibration::CalibrationUi,
     pub(crate) controls: Option<Controls>,
@@ -557,6 +577,9 @@ impl AgnoPeriphApp {
             auto_switch_note: None,
             timing: options.timing,
             switch_timing: None,
+            game_detected: None,
+            switch_logged: BTreeMap::new(),
+            process_checks: 0,
             load_timing: LoadTiming::default(),
             calibration: calibration::CalibrationUi::default(),
             controls: None,
@@ -571,7 +594,7 @@ impl AgnoPeriphApp {
             control_subscriptions: Vec::new(),
         };
         if options.watch_processes {
-            app.watcher = Some(Self::spawn_process_watcher(cx));
+            app.watcher = Some(Self::spawn_process_watcher(&app.system, cx));
         }
         if options.watch_hardware {
             app.hardware_watcher = Some(Self::spawn_hardware_watcher(cx));
@@ -782,6 +805,11 @@ impl AgnoPeriphApp {
     /// Explains a part of a Game Profile switch that wasn't written automatically.
     pub fn auto_switch_note(&self) -> Option<&SharedString> {
         self.auto_switch_note.as_ref()
+    }
+
+    /// How many times the process watcher has looked for games.
+    pub fn process_checks(&self) -> usize {
+        self.process_checks
     }
 
     pub fn is_dry_run(&self) -> bool {
@@ -1289,11 +1317,14 @@ impl AgnoPeriphApp {
     }
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
-        while !self.is_loading
-            && let Some(ix) = next_startable(&self.queue, &self.in_flight, |device| {
-                self.is_device_loading(device)
-            })
-            && let Some(job) = self.queue.remove(ix)
+        if self.is_loading {
+            return;
+        }
+        // First, so that a queued edit waits for the device's real values.
+        self.start_read_backs(cx);
+        while let Some(ix) = next_startable(&self.queue, &self.in_flight, |device| {
+            self.is_device_loading(device)
+        }) && let Some(job) = self.queue.remove(ix)
         {
             self.in_flight
                 .insert(job.device.clone(), job.origin.clone());
@@ -1308,6 +1339,82 @@ impl AgnoPeriphApp {
                 _ => self.run_job(job, cx),
             }
         }
+    }
+
+    /// Reads back each device a profile switch left unconfirmed, once no further switch is
+    /// queued for it.
+    fn start_read_backs(&mut self, cx: &mut Context<Self>) {
+        let owed: Vec<DeviceId> = self
+            .devices
+            .iter()
+            .filter(|d| d.is_unconfirmed && !d.is_loading)
+            .map(DeviceSnapshot::id)
+            .filter(|&id| !self.in_flight.contains_key(id))
+            .filter(|&id| {
+                let next = self.queue.iter().find(|job| job.device == *id);
+                !next.is_some_and(|job| matches!(job.origin, JobOrigin::ProfileSwitch { .. }))
+            })
+            .cloned()
+            .collect();
+        for device in owed {
+            self.in_flight.insert(device.clone(), JobOrigin::ReadBack);
+            let service = self.service.clone();
+            let revision = self.revision;
+            cx.spawn(async move |this, cx| {
+                let id = device.clone();
+                let reply = cx
+                    .background_spawn(async move { service.read_back(&id) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.finish_read_back(&device, revision, reply, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn finish_read_back(
+        &mut self,
+        device: &DeviceId,
+        revision: u64,
+        reply: CoreResult<DeviceSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight.remove(device);
+        // A refresh since then reads the device itself. One that fails leaves the values
+        // unconfirmed, so the queue asks again.
+        if revision == self.revision {
+            self.sync_packets();
+            if let Ok(mut snapshot) = reply {
+                snapshot.is_unconfirmed = false;
+                let is_lost = snapshot
+                    .warnings
+                    .iter()
+                    .any(|w| crate::backend::is_disconnect_message(&w.message));
+                let name = snapshot.info.model_name.clone();
+                self.store_snapshot(snapshot);
+                self.observe_batteries(cx);
+                if is_lost {
+                    self.banner_device = Some(device.clone());
+                    self.banner = Some(Banner {
+                        title: format!("Couldn’t read {name} after switching its profile").into(),
+                        message: "Refresh to verify its current state.".into(),
+                    });
+                    self.schedule_auto_reconnect(false, cx);
+                } else {
+                    self.reconnect_attempts = 0;
+                }
+            } else if let Some(slot) = self.devices.iter_mut().find(|d| d.id() == device) {
+                // The device is gone from the service, which takes no writes for it until a
+                // refresh has read it again.
+                slot.is_unconfirmed = false;
+            }
+            self.renormalize_draft();
+            self.request_sync(cx);
+        }
+        self.pump_queue(cx);
+        cx.emit(TrayChanged);
+        cx.notify();
     }
 
     /// Gives up `job`'s in-flight slot and puts it back at the head of the queue.
@@ -1326,12 +1433,27 @@ impl AgnoPeriphApp {
             changes,
             origin,
         } = job;
+        let is_switch = matches!(origin, JobOrigin::ProfileSwitch { .. });
+        let writes = changes.len();
         cx.spawn(async move |this, cx| {
             let device_for_reply = device.clone();
             let reply = cx
-                .background_spawn(async move { service.apply_batch(&device, changes) })
+                .background_spawn(async move {
+                    if is_switch {
+                        service.apply_switch(&device, changes)
+                    } else {
+                        service.apply_batch(&device, changes)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let JobOrigin::ProfileSwitch {
+                    detected: Some(detected),
+                    ..
+                } = origin
+                {
+                    this.log_switch_write(&device_for_reply, detected, writes, reply.1.is_none());
+                }
                 this.finish_job(&device_for_reply, &origin, reply, cx);
             });
         })
@@ -1388,6 +1510,11 @@ impl AgnoPeriphApp {
         } = origin
         {
             self.pending_targets.remove(device.as_str());
+            // The game may have changed during the write. Queued now, that switch goes
+            // ahead of the read-back instead of waiting for the next poll behind it.
+            if !has_failed && self.config.auto_switch_enabled && !self.is_loading {
+                self.queue_auto_switch(device);
+            }
             self.maybe_flush_switch_notification(cx);
             if let Some(timing) = self.switch_timing.as_mut() {
                 timing.writes += usize::from(has_written);
@@ -1456,6 +1583,7 @@ impl AgnoPeriphApp {
                 slot,
                 is_software,
                 is_automatic,
+                ..
             } => {
                 if *is_software {
                     self.config.ensure_software_profiles(device).active_slot = *slot;
@@ -1475,6 +1603,7 @@ impl AgnoPeriphApp {
                 self.calibration.polls = 0;
             }
             JobOrigin::CalibrationPoll => self.calibration.polls += 1,
+            JobOrigin::ReadBack => {}
         }
     }
 
@@ -1878,12 +2007,36 @@ impl AgnoPeriphApp {
 
     // ---- Game Profile switcher -------------------------------------------------------
 
-    fn spawn_process_watcher(cx: &mut Context<Self>) -> Task<()> {
+    /// Checks for games every [`PROCESS_POLL_INTERVAL`], and sooner when the foreground
+    /// window changes. Only the poll notices a game that exits or never takes the foreground.
+    fn spawn_process_watcher(
+        system: &Arc<dyn SystemIntegration>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        // One slot: signals arriving while a check is already due ask for that same check.
+        let (signals, due) = async_channel::bounded(1);
+        let foreground = signals.clone();
+        let hook = system.watch_foreground(Box::new(move || {
+            let _ = foreground.try_send(WatchSignal::Foreground);
+        }));
         cx.spawn(async move |this, cx| {
+            let _hook = hook;
+            let executor = cx.background_executor().clone();
+            let _poll = cx.background_spawn(async move {
+                while !signals.is_closed() {
+                    executor.timer(PROCESS_POLL_INTERVAL).await;
+                    let _ = signals.try_send(WatchSignal::Poll);
+                }
+            });
             let mut watcher = None;
-            loop {
-                cx.background_executor().timer(PROCESS_POLL_INTERVAL).await;
-                let Ok((enabled, has_games, has_defaults)) = this.read_with(cx, |this, _| {
+            while let Ok(signal) = due.recv().await {
+                if signal == WatchSignal::Foreground {
+                    cx.background_executor().timer(FOREGROUND_DEBOUNCE).await;
+                    // The rest of the burst is covered by this check.
+                    let _ = due.try_recv();
+                }
+                let Ok((enabled, has_games, has_defaults)) = this.update(cx, |this, _| {
+                    this.process_checks += 1;
                     (
                         this.config.auto_switch_enabled,
                         this.config
@@ -2077,6 +2230,7 @@ impl AgnoPeriphApp {
             } else {
                 None
             };
+            self.game_detected = Some(Instant::now());
             self.start_switch_timing();
             changed = true;
         }
@@ -2087,34 +2241,9 @@ impl AgnoPeriphApp {
             }
             return;
         }
-        let targets = self.current_targets();
-        let switches: Vec<(DeviceId, u8)> = self
-            .devices
-            .iter()
-            // One still loading is left unmarked, so a later poll switches it.
-            .filter(|d| d.has_preset_data())
-            .map(DeviceSnapshot::id)
-            // A device with unsaved edits switches once they are applied or discarded.
-            .filter(|&id| !self.has_unsaved(id))
-            .filter_map(|id| {
-                let key = id.as_str();
-                let &slot = targets?.get(key)?;
-                (self.applied_targets.get(key) != Some(&slot)
-                    && !self.pending_targets.contains(key))
-                .then(|| (id.clone(), slot))
-            })
-            .collect();
-        for (device, slot) in switches {
-            let key = device.as_str().to_owned();
-            if self.current_slot(&device) == Some(slot) {
-                self.applied_targets.insert(key, slot);
-                continue;
-            }
-            if let Some(job) = self.profile_switch_job(&device, slot, true) {
-                self.pending_targets.insert(key);
-                self.queue.push_back(job);
-                changed = true;
-            }
+        let devices: Vec<DeviceId> = self.devices.iter().map(|d| d.id().clone()).collect();
+        for device in devices {
+            changed |= self.queue_auto_switch(&device);
         }
         self.maybe_flush_switch_notification(cx);
         self.finish_switch_timing();
@@ -2123,6 +2252,52 @@ impl AgnoPeriphApp {
             cx.emit(TrayChanged);
             cx.notify();
         }
+    }
+
+    /// Queues the switch `device` still needs for the active game or the desktop, if any.
+    fn queue_auto_switch(&mut self, device: &DeviceId) -> bool {
+        let key = device.as_str();
+        let Some(&slot) = self.current_targets().and_then(|t| t.get(key)) else {
+            return false;
+        };
+        // One still loading is left unmarked, so a later poll switches it. A device with
+        // unsaved edits switches once they are applied or discarded.
+        if !self
+            .device(device)
+            .is_some_and(DeviceSnapshot::has_preset_data)
+            || self.has_unsaved(device)
+            || self.applied_targets.get(key) == Some(&slot)
+            || self.pending_targets.contains(key)
+        {
+            return false;
+        }
+        if self.current_slot(device) == Some(slot) {
+            self.applied_targets.insert(key.to_owned(), slot);
+            return false;
+        }
+        let Some(job) = self.profile_switch_job(device, slot, true) else {
+            return false;
+        };
+        self.pending_targets.insert(key.to_owned());
+        self.queue.push_back(job);
+        true
+    }
+
+    /// Logs the time from detecting a game change to `device`'s last write for it.
+    fn log_switch_write(&mut self, device: &DeviceId, detected: Instant, writes: usize, ok: bool) {
+        // A later switch for the same game change, such as after a refresh, wasn't waiting.
+        if !self.timing.is_enabled()
+            || self.switch_logged.insert(device.clone(), detected) == Some(detected)
+        {
+            return;
+        }
+        let mut span = self.timing.span_since("switch_write", detected);
+        if let Some(snapshot) = self.device(device) {
+            span.text("device", &snapshot.info.model_name);
+        }
+        span.field("writes", &writes);
+        span.field("ok", &ok);
+        span.field("dry_run", &self.dry_run);
     }
 
     /// The presets the active game, or else the desktop, assigns to devices.
@@ -2187,7 +2362,9 @@ impl AgnoPeriphApp {
     }
 
     fn record_auto_switch(&mut self, device: &DeviceId, slot: u8) {
-        if self.pending_switch_notice.is_none() {
+        // A switch overtaken by another game change is followed by one that reports instead.
+        let is_wanted = self.current_targets().and_then(|t| t.get(device.as_str())) == Some(&slot);
+        if self.pending_switch_notice.is_none() || !is_wanted {
             return;
         }
         let device_name = self
@@ -2266,6 +2443,7 @@ impl AgnoPeriphApp {
                 slot,
                 is_software,
                 is_automatic,
+                detected: self.game_detected.filter(|_| is_automatic),
             },
         })
     }

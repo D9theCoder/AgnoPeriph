@@ -3,6 +3,7 @@
 //! Every side effect outside the HID backend goes through [`SystemIntegration`] so headless
 //! tests never touch the registry or `%APPDATA%`.
 
+use std::any::Any;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -58,6 +59,9 @@ pub fn run_command_line(exe: &Path, minimized: bool) -> String {
     }
 }
 
+/// Keeps a [`SystemIntegration::watch_foreground`] watch alive until dropped.
+pub type ForegroundWatch = Box<dyn Any + Send>;
+
 /// Side effects the app performs on the host system.
 pub trait SystemIntegration: Send + Sync {
     /// Registers or removes the sign-in launch entry.
@@ -80,6 +84,13 @@ pub trait SystemIntegration: Send + Sync {
     /// Returns `Ok(true)` when the app should quit so the installer can replace the
     /// running binary cleanly, or `Ok(false)` in detached/test harnesses.
     fn launch_installer(&self, path: &Path) -> Result<bool, String>;
+
+    /// Calls `on_change` whenever another window comes to the foreground. It is called from
+    /// another thread and must not block. `None` when nothing watches.
+    fn watch_foreground(&self, on_change: Box<dyn Fn() + Send>) -> Option<ForegroundWatch> {
+        let _ = on_change;
+        None
+    }
 }
 
 /// No-op integration for tests and previews: nothing leaves the process.
@@ -117,6 +128,7 @@ pub struct WindowsSystem {
     config_path: Option<PathBuf>,
     toast_icon_path: OnceLock<Option<PathBuf>>,
     toast_registered: OnceLock<bool>,
+    watches_foreground: bool,
 }
 
 impl fmt::Debug for WindowsSystem {
@@ -133,7 +145,14 @@ impl WindowsSystem {
             config_path,
             toast_icon_path: OnceLock::new(),
             toast_registered: OnceLock::new(),
+            watches_foreground: false,
         }
+    }
+
+    /// Whether to hook foreground window changes. Off by default, so only the real app does.
+    pub fn with_foreground_hook(mut self, enabled: bool) -> Self {
+        self.watches_foreground = enabled;
+        self
     }
 
     pub fn config_path(&self) -> Option<&Path> {
@@ -331,6 +350,23 @@ impl SystemIntegration for WindowsSystem {
         {
             let _ = path;
             Err("installing updates is only available on Windows".to_owned())
+        }
+    }
+
+    fn watch_foreground(&self, on_change: Box<dyn Fn() + Send>) -> Option<ForegroundWatch> {
+        #[cfg(windows)]
+        {
+            if !self.watches_foreground {
+                return None;
+            }
+            // Without the hook the process poll still finds games.
+            let hook = agnoperiph_winsys::foreground::ForegroundHook::new(on_change).ok()?;
+            Some(Box::new(hook))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on_change;
+            None
         }
     }
 }

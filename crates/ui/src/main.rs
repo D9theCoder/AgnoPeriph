@@ -65,7 +65,7 @@ fn main() {
         Ok(config) => (config, None),
         Err(err) => (AppConfig::default(), Some(err)),
     };
-    let system = Arc::new(WindowsSystem::new(config_path));
+    let system = Arc::new(WindowsSystem::new(config_path).with_foreground_hook(!use_mock));
 
     let application = gpui_kit::application().with_assets(agnoperiph::icons::AppAssets);
     let application = if start_minimized {

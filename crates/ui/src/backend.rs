@@ -196,6 +196,9 @@ pub struct DeviceSnapshot {
     /// `true` from identification until the full read finishes. Settings that are missing
     /// or left over from an earlier read must not be acted on, and nothing may be written.
     pub is_loading: bool,
+    /// `true` while the values are what a profile switch should have left on the device,
+    /// until [`PeripheralService::read_back`] replaces them with what it holds.
+    pub is_unconfirmed: bool,
 }
 
 impl DeviceSnapshot {
@@ -219,6 +222,7 @@ impl DeviceSnapshot {
             warnings: Vec::new(),
             is_preview: false,
             is_loading: true,
+            is_unconfirmed: false,
         }
     }
 
@@ -434,6 +438,24 @@ pub trait PeripheralService: Send + Sync {
             }
         }
         (last, None)
+    }
+
+    /// [`Self::apply_batch`] for a profile switch, which may leave out the full read-back so
+    /// that a switch queued behind it needn't wait. The returned snapshot then has
+    /// [`DeviceSnapshot::is_unconfirmed`] set. A failed switch reads back at once.
+    #[allow(clippy::type_complexity)]
+    fn apply_switch(
+        &self,
+        device: &DeviceId,
+        changes: Vec<SettingChange>,
+    ) -> (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>) {
+        self.apply_batch(device, changes)
+    }
+
+    /// Reads everything back from a device [`Self::apply_switch`] left unconfirmed. A read
+    /// that fails is reported in the snapshot's warnings.
+    fn read_back(&self, device: &DeviceId) -> CoreResult<DeviceSnapshot> {
+        Err(CoreError::DeviceNotFound(device.to_string()))
     }
 
     /// Returns a copy of the most recent traced HID frames, oldest first. The UI thread calls
@@ -1302,6 +1324,7 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
         warnings,
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 
@@ -1327,7 +1350,7 @@ fn reread_pointer(
     peripheral: &mut dyn Peripheral,
     previous: &DeviceSnapshot,
 ) -> Option<DeviceSnapshot> {
-    if !previous.warnings.is_empty() {
+    if !previous.warnings.is_empty() || previous.is_unconfirmed {
         return None;
     }
     let profiles = match peripheral.as_profiles_mut() {
@@ -1346,6 +1369,18 @@ fn reread_pointer(
     next.pointer = Some(state);
     next.is_preview = false;
     Some(next)
+}
+
+/// Whether the read-back after `change` can't wait: a new USB polling rate resets the
+/// interface, and extreme mode moves the travel limits the next write is validated against.
+fn must_read_back_now(snapshot: &DeviceSnapshot, change: &SettingChange) -> bool {
+    let SettingChange::KeyboardConfig(next) = change else {
+        return false;
+    };
+    snapshot.keyboard_config.as_ref().is_none_or(|current| {
+        next.polling_rate != current.snapshot.polling_rate
+            || next.extreme_mode != current.snapshot.extreme_mode
+    })
 }
 
 fn apply_to_peripheral(peripheral: &mut dyn Peripheral, change: &SettingChange) -> CoreResult<()> {
@@ -2221,6 +2256,100 @@ impl PeripheralService for LiveHidService {
         device: &DeviceId,
         change: SettingChange,
     ) -> Result<DeviceSnapshot, ApplyError> {
+        self.apply_one(device, &change, false)
+    }
+
+    fn apply_batch(
+        &self,
+        device: &DeviceId,
+        changes: Vec<SettingChange>,
+    ) -> (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>) {
+        self.run_batch(device, changes, false)
+    }
+
+    fn apply_switch(
+        &self,
+        device: &DeviceId,
+        changes: Vec<SettingChange>,
+    ) -> (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>) {
+        self.run_batch(device, changes, true)
+    }
+
+    fn read_back(&self, device: &DeviceId) -> CoreResult<DeviceSnapshot> {
+        let queued = Instant::now();
+        let _bus = self.share_bus();
+        let (slot, dry_run) = self.lookup(device)?;
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
+        // A failed switch or a reopen has read the device since.
+        if !target.snapshot.is_unconfirmed {
+            return Ok(target.snapshot.clone());
+        }
+        let sink = Arc::clone(&target.sink);
+        let mut span = self.timed("read_back", &sink.frames, queued, dry_run);
+        span.text("device", &target.snapshot.info.model_name);
+
+        if target.peripheral.is_none() {
+            target.peripheral = self.open_matching_peripheral(target, dry_run);
+        }
+        let Some(peripheral) = target.peripheral.as_deref_mut() else {
+            let message = CoreError::NotConnected(device.to_string()).to_string();
+            target.snapshot = target.snapshot.failed_to_load(message);
+            return Ok(target.snapshot.clone());
+        };
+        let snapshot = collect_snapshot(peripheral);
+        if has_disconnect_warning(&snapshot) {
+            target.peripheral = None;
+            if let Some(reopened) = self.reopen_device(target, dry_run, false) {
+                *target = reopened;
+                return Ok(target.snapshot.clone());
+            }
+        }
+        target.snapshot = snapshot.clone();
+        Ok(snapshot)
+    }
+
+    fn packet_log(&self) -> Vec<PacketTraceEntry> {
+        self.sink.log.snapshot()
+    }
+
+    fn clear_packet_log(&self) {
+        self.sink.log.clear();
+    }
+
+    fn read_live_key_travel(&self, device: &DeviceId) -> CoreResult<Vec<KeyTravelSample>> {
+        self.read_live_key_travel_inner(device, None)
+    }
+
+    fn read_live_key_travel_focused(
+        &self,
+        device: &DeviceId,
+        focus_keys: &[KeyIndex],
+    ) -> CoreResult<Vec<KeyTravelSample>> {
+        self.read_live_key_travel_inner(device, Some(focus_keys))
+    }
+
+    fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        Ok(self
+            .sync_onboard_state(device)?
+            .and_then(|(snapshot, has_changed)| has_changed.then_some(snapshot)))
+    }
+
+    fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        Ok(self
+            .sync_onboard_state(device)?
+            .map(|(snapshot, _)| snapshot))
+    }
+}
+
+/// The write paths behind [`PeripheralService`].
+impl LiveHidService {
+    fn apply_one(
+        &self,
+        device: &DeviceId,
+        change: &SettingChange,
+        defer_read_back: bool,
+    ) -> Result<DeviceSnapshot, ApplyError> {
         let queued = Instant::now();
         let _bus = self.share_bus();
         let (slot, dry_run) = self.lookup(device).map_err(ApplyError::rejected)?;
@@ -2228,18 +2357,21 @@ impl PeripheralService for LiveHidService {
         let target = &mut *guard;
         let sink = Arc::clone(&target.sink);
         let mut span = self.timed("apply", &sink.frames, queued, dry_run);
-        span.field("change", &ChangeKind(&change));
+        span.field("change", &ChangeKind(change));
         span.text("device", &target.snapshot.info.model_name);
 
-        if let Err(err) = validate_change(&target.snapshot, &change) {
+        if let Err(err) = validate_change(&target.snapshot, change) {
             return Err(ApplyError::rejected(err));
         }
 
         let is_polling_rate_change = matches!(
-            (&change, &target.snapshot.keyboard_config),
+            (change, &target.snapshot.keyboard_config),
             (SettingChange::KeyboardConfig(next), Some(current))
                 if next.polling_rate != current.snapshot.polling_rate
         );
+        let defer_read_back = defer_read_back
+            && !must_read_back_now(&target.snapshot, change)
+            && !has_disconnect_warning(&target.snapshot);
 
         if target.peripheral.is_none() {
             if let Some(fresh) = self.open_matching_peripheral(target, dry_run) {
@@ -2273,7 +2405,7 @@ impl PeripheralService for LiveHidService {
                 .peripheral
                 .as_deref_mut()
                 .expect("checked Some above"),
-            &change,
+            change,
         ) {
             // A driver that refuses a write it cannot express (e.g. Wooting's readonly actuation
             // table) fails before tracing any frame; only then is it safe to skip the re-read.
@@ -2301,7 +2433,7 @@ impl PeripheralService for LiveHidService {
                         .peripheral
                         .as_deref_mut()
                         .expect("reopened device always has a live peripheral");
-                    if apply_to_peripheral(peripheral, &change).is_ok() {
+                    if apply_to_peripheral(peripheral, change).is_ok() {
                         let snapshot = collect_snapshot(peripheral);
                         reopened.snapshot = snapshot.clone();
                         *target = reopened;
@@ -2327,8 +2459,14 @@ impl PeripheralService for LiveHidService {
         }
 
         if dry_run {
-            apply_change_to_snapshot(&mut target.snapshot, &change);
+            apply_change_to_snapshot(&mut target.snapshot, change);
             target.snapshot.is_preview = true;
+            return Ok(target.snapshot.clone());
+        }
+
+        if defer_read_back {
+            apply_change_to_snapshot(&mut target.snapshot, change);
+            target.snapshot.is_unconfirmed = true;
             return Ok(target.snapshot.clone());
         }
 
@@ -2359,18 +2497,19 @@ impl PeripheralService for LiveHidService {
         Ok(snapshot)
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn apply_batch(
+    #[allow(clippy::type_complexity)]
+    fn run_batch(
         &self,
         device: &DeviceId,
         changes: Vec<SettingChange>,
+        mut defer_read_back: bool,
     ) -> (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>) {
         if changes.is_empty() {
             return (None, None);
         }
         if changes.len() == 1 {
             let change = changes.into_iter().next().expect("checked non-empty");
-            return match self.apply(device, change) {
+            return match self.apply_one(device, &change, defer_read_back) {
                 Ok(snapshot) => (Some(snapshot), None),
                 Err(err) => (None, Some((0, 1, err))),
             };
@@ -2414,6 +2553,8 @@ impl PeripheralService for LiveHidService {
             }
         }
 
+        defer_read_back &= !has_disconnect_warning(&target.snapshot);
+
         for (ix, change) in changes.into_iter().enumerate() {
             if let Err(err) = validate_change(&target.snapshot, &change) {
                 let last = if applied_any {
@@ -2437,6 +2578,7 @@ impl PeripheralService for LiveHidService {
                 (SettingChange::KeyboardConfig(next), Some(current))
                     if next.polling_rate != current.snapshot.polling_rate
             );
+            defer_read_back &= !must_read_back_now(&target.snapshot, &change);
 
             if matches!(change, SettingChange::PollCalibrationProgress) {
                 let peripheral = target
@@ -2511,6 +2653,8 @@ impl PeripheralService for LiveHidService {
                             apply_change_to_snapshot(&mut reopened.snapshot, &change);
                             *target = reopened;
                             applied_any = true;
+                            // The reopened handle has been read once; confirm the rest now.
+                            defer_read_back = false;
                             continue;
                         }
                         let refreshed = collect_snapshot(peripheral);
@@ -2578,6 +2722,11 @@ impl PeripheralService for LiveHidService {
             return (Some(target.snapshot.clone()), None);
         }
 
+        if defer_read_back {
+            target.snapshot.is_unconfirmed = true;
+            return (Some(target.snapshot.clone()), None);
+        }
+
         let snapshot = read_back(
             target
                 .peripheral
@@ -2608,38 +2757,6 @@ impl PeripheralService for LiveHidService {
 
         target.snapshot = snapshot.clone();
         (Some(snapshot), None)
-    }
-
-    fn packet_log(&self) -> Vec<PacketTraceEntry> {
-        self.sink.log.snapshot()
-    }
-
-    fn clear_packet_log(&self) {
-        self.sink.log.clear();
-    }
-
-    fn read_live_key_travel(&self, device: &DeviceId) -> CoreResult<Vec<KeyTravelSample>> {
-        self.read_live_key_travel_inner(device, None)
-    }
-
-    fn read_live_key_travel_focused(
-        &self,
-        device: &DeviceId,
-        focus_keys: &[KeyIndex],
-    ) -> CoreResult<Vec<KeyTravelSample>> {
-        self.read_live_key_travel_inner(device, Some(focus_keys))
-    }
-
-    fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
-        Ok(self
-            .sync_onboard_state(device)?
-            .and_then(|(snapshot, has_changed)| has_changed.then_some(snapshot)))
-    }
-
-    fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
-        Ok(self
-            .sync_onboard_state(device)?
-            .map(|(snapshot, _)| snapshot))
     }
 }
 
@@ -3784,6 +3901,125 @@ mod tests {
 
         assert_eq!(snapshot.profiles.unwrap().snapshot.active_slot.index(), 1);
         assert_eq!(macro_reads(&service), 32);
+    }
+
+    fn switch_to(service: &LiveHidService, id: &DeviceId, slot: u8) -> DeviceSnapshot {
+        let change = SettingChange::Profile(ProfileSlot::new(slot));
+        let (snapshot, failure) = service.apply_switch(id, vec![change]);
+        assert!(failure.is_none(), "{failure:?}");
+        snapshot.unwrap()
+    }
+
+    #[test]
+    fn queued_switches_are_followed_by_one_full_read() {
+        let (service, id) = lamzu_service(|mock| {
+            push_lamzu_reply(mock, atlantis::Command::WriteActiveProfile, &[1]);
+            push_lamzu_reply(mock, atlantis::Command::WriteActiveProfile, &[0]);
+            push_lamzu_full_read(mock, 0, 1);
+        });
+
+        let first = switch_to(&service, &id, 1);
+        assert!(first.is_unconfirmed);
+        assert_eq!(first.profiles.unwrap().snapshot.active_slot.index(), 1);
+        let second = switch_to(&service, &id, 0);
+        assert!(second.is_unconfirmed);
+        assert_eq!(sent_frames(&service).len(), 2, "writes only");
+
+        let confirmed = service.read_back(&id).unwrap();
+        assert!(!confirmed.is_unconfirmed);
+        assert_eq!(confirmed.pointer.unwrap().snapshot.motion_sync, Some(true));
+        assert_eq!(macro_reads(&service), 32);
+        let sent = sent_frames(&service).len();
+        service.read_back(&id).unwrap();
+        assert_eq!(sent_frames(&service).len(), sent, "nothing is owed");
+    }
+
+    #[test]
+    fn a_pointer_write_on_an_unconfirmed_device_reads_everything_back() {
+        let (service, id) = lamzu_service(|mock| {
+            push_lamzu_reply(mock, atlantis::Command::WriteActiveProfile, &[1]);
+            push_lamzu_ack(mock, atlantis::flash::MOTION_SYNC, 1);
+            push_lamzu_full_read(mock, 1, 1);
+        });
+        switch_to(&service, &id, 1);
+
+        let snapshot = turn_on_motion_sync(&service, &id);
+
+        assert!(!snapshot.is_unconfirmed);
+        assert_eq!(macro_reads(&service), 32);
+    }
+
+    #[test]
+    fn a_refused_switch_reads_everything_back_at_once() {
+        let (service, id) = lamzu_service(|mock| {
+            let mut refusal = atlantis::encode_request(
+                atlantis::Command::WriteFlash,
+                atlantis::flash::MOTION_SYNC,
+                &atlantis::seal_field(&[1]),
+            )
+            .unwrap();
+            refusal[2] = 1;
+            refusal[16] = atlantis::compute_checksum(&refusal[..16]);
+            mock.push_input_response(refusal.to_vec());
+            push_lamzu_full_read(mock, 0, 0);
+        });
+        let change = SettingChange::Pointer(PointerChange::MotionSync(true));
+
+        let (_, failure) = service.apply_switch(&id, vec![change]);
+
+        let refreshed = failure.expect("refused").2.refreshed_snapshot.unwrap();
+        assert!(!refreshed.is_unconfirmed);
+        assert_eq!(macro_reads(&service), 32);
+    }
+
+    #[test]
+    fn a_silent_read_back_does_not_delay_another_devices_switch() {
+        let (stall, has_stalled, release) = Stall::new();
+        let scripted = |descriptor: &HidDeviceDescriptor| {
+            let mut mock = MockHidTransport::new(descriptor.clone());
+            push_lamzu_reply(&mut mock, atlantis::Command::ReadFirmwareVersion, &[2, 0]);
+            push_lamzu_full_read(&mut mock, 0, 0);
+            push_lamzu_reply(&mut mock, atlantis::Command::WriteActiveProfile, &[1]);
+            mock
+        };
+        let first = lamzu_descriptor();
+        let second = other_lamzu_descriptor();
+        let is_broken = Arc::new(AtomicBool::new(false));
+        let broken = BrokenTransport {
+            inner: scripted(&first),
+            is_broken: Arc::clone(&is_broken),
+            stall: Some(Arc::clone(&stall)),
+        };
+        let healthy = scripted(&second);
+        let ports: Vec<Port> = vec![
+            (first, Some(Box::new(broken))),
+            (second, Some(Box::new(healthy))),
+        ];
+        let enumerator = Arc::new(PortEnumerator {
+            ports: Mutex::new(ports),
+            opened: Mutex::default(),
+        });
+        let service = LiveHidService::with_enumerator_and_mode(enumerator, false);
+        let devices = service.refresh().unwrap();
+        switch_to(&service, devices[0].id(), 1);
+        is_broken.store(true, Ordering::SeqCst);
+
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(|| service.read_back(devices[0].id()));
+            has_stalled
+                .recv_timeout(STALL_LIMIT)
+                .expect("the first mouse is being read back");
+
+            let switched = switch_to(&service, devices[1].id(), 1);
+
+            assert!(
+                !stall.has_timed_out(),
+                "the switch waited for the other mouse's read"
+            );
+            assert!(switched.is_unconfirmed);
+            drop(release);
+            assert!(!reading.join().unwrap().unwrap().is_unconfirmed);
+        });
     }
 
     /// How long a parked thread waits before giving up, so a failing test still ends.

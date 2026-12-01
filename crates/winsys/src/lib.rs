@@ -4,5 +4,6 @@
 //! one Windows facility and exposes a safe API, so every other crate can keep
 //! `#![forbid(unsafe_code)]`.
 
+pub mod foreground;
 pub mod instance;
 pub mod processes;

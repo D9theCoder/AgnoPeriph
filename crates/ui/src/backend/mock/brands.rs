@@ -214,6 +214,7 @@ fn razer_snapshot(profile: RazerProductProfile) -> DeviceSnapshot {
         warnings: Vec::new(),
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 
@@ -293,6 +294,7 @@ fn pulsar_snapshot() -> DeviceSnapshot {
         warnings: Vec::new(),
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 
@@ -432,6 +434,7 @@ fn via_snapshot() -> DeviceSnapshot {
         warnings: Vec::new(),
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 
@@ -507,6 +510,7 @@ fn wooting_snapshot(profile: WootingProductProfile) -> DeviceSnapshot {
         warnings: Vec::new(),
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 

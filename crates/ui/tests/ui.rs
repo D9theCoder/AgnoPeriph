@@ -1,16 +1,16 @@
 //! UI integration tests: the production `AgnoPeriphApp` in a headless window, driven
 //! by real pointer events against deterministic peripheral services.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agnoperiph::app::LOAD_RETRY_INTERVAL;
+use agnoperiph::app::{FOREGROUND_DEBOUNCE, LOAD_RETRY_INTERVAL, PROCESS_POLL_INTERVAL};
 use agnoperiph::backend::{
-    ApplyError, DeviceSnapshot, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID,
-    MOCK_VIA_ID, MOCK_WOOTING_ID, MockPeripheralService, PeripheralService, PointerChange,
-    SettingChange, UnavailableDevice,
+    ApplyError, DeviceSnapshot, DeviceWarning, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID,
+    MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID, MockPeripheralService, PeripheralService,
+    PointerChange, SettingChange, UnavailableDevice,
 };
 use agnoperiph::device_watch::DEVICE_SCAN_INTERVAL;
 use agnoperiph::draft::ChangeId;
@@ -4461,4 +4461,340 @@ fn a_game_switch_writes_to_both_devices_at_once(cx: &mut TestAppContext) {
         assert_eq!(app.current_slot(&mouse()), Some(1));
         assert_eq!(app.current_slot(&keyboard()), Some(3));
     });
+}
+
+// ---- Switch latency ------------------------------------------------------------------
+
+/// A mock that leaves a switch unconfirmed until it is read back, as the live service does,
+/// and records the order of both.
+struct DeferringService {
+    inner: MockPeripheralService,
+    events: Arc<Mutex<Vec<String>>>,
+    unconfirmed: Mutex<BTreeSet<DeviceId>>,
+    /// Makes every read-back report a lost device.
+    loses_read_back: bool,
+}
+
+impl DeferringService {
+    fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let inner = MockPeripheralService::new();
+        inner.set_dry_run(false);
+        let service = Self {
+            inner,
+            events: events.clone(),
+            unconfirmed: Mutex::default(),
+            loses_read_back: false,
+        };
+        (service, events)
+    }
+
+    fn record(&self, event: &str, device: &DeviceId) {
+        let name = if *device == mouse() {
+            "mouse"
+        } else {
+            "keyboard"
+        };
+        self.events.lock().unwrap().push(format!("{event} {name}"));
+    }
+}
+
+impl PeripheralService for DeferringService {
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
+    }
+
+    fn set_dry_run(&self, dry_run: bool) {
+        self.inner.set_dry_run(dry_run);
+    }
+
+    fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+        self.unconfirmed.lock().unwrap().clear();
+        self.inner.refresh()
+    }
+
+    fn apply(
+        &self,
+        device: &DeviceId,
+        change: SettingChange,
+    ) -> Result<DeviceSnapshot, ApplyError> {
+        self.inner.apply(device, change)
+    }
+
+    fn apply_switch(
+        &self,
+        device: &DeviceId,
+        changes: Vec<SettingChange>,
+    ) -> (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>) {
+        self.record("switch", device);
+        let (mut snapshot, failure) = self.inner.apply_batch(device, changes);
+        if let Some(snapshot) = snapshot.as_mut() {
+            self.unconfirmed.lock().unwrap().insert(device.clone());
+            snapshot.is_unconfirmed = true;
+        }
+        (snapshot, failure)
+    }
+
+    fn read_back(&self, device: &DeviceId) -> CoreResult<DeviceSnapshot> {
+        self.record("read", device);
+        self.unconfirmed.lock().unwrap().remove(device);
+        let mut snapshot = self
+            .inner
+            .read_hardware_state(device)?
+            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
+        if self.loses_read_back {
+            snapshot
+                .warnings
+                .push(DeviceWarning::new("Pointer", "device disconnected"));
+        }
+        Ok(snapshot)
+    }
+
+    fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        let mut snapshot = self.inner.read_hardware_state(device)?;
+        if let Some(snapshot) = snapshot.as_mut() {
+            snapshot.is_unconfirmed = self.unconfirmed.lock().unwrap().contains(device);
+        }
+        Ok(snapshot)
+    }
+
+    fn packet_log(&self) -> Vec<PacketTraceEntry> {
+        self.inner.packet_log()
+    }
+
+    fn clear_packet_log(&self) {
+        self.inner.clear_packet_log();
+    }
+}
+
+/// A game that switches both devices, with a desktop preset for the mouse.
+fn switching_config() -> agnoperiph::game_profiles::AppConfig {
+    use agnoperiph::game_profiles::{AppConfig, GameProfile};
+
+    let mut config = AppConfig::default();
+    let mut game = GameProfile::new("cs2", "CS2", "cs2.exe", r"C:\Games\cs2.exe");
+    game.device_targets.insert(mouse().as_str().to_owned(), 1);
+    game.device_targets
+        .insert(keyboard().as_str().to_owned(), 3);
+    config.upsert_game_profile(game);
+    config
+        .default_targets
+        .insert(mouse().as_str().to_owned(), 0);
+    config
+}
+
+fn events_of(events: &Mutex<Vec<String>>, device: &str) -> Vec<String> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.ends_with(device))
+        .cloned()
+        .collect()
+}
+
+fn has_unconfirmed(cx: &mut TestAppContext, app: &Entity<AgnoPeriphApp>) -> bool {
+    cx.update(|cx| app.read(cx).devices().iter().any(|d| d.is_unconfirmed))
+}
+
+#[gpui_kit::test]
+fn a_game_switch_logs_each_devices_last_write_and_reads_back_afterwards(cx: &mut TestAppContext) {
+    let (service, events) = DeferringService::new();
+    let timing = TimingLog::in_memory();
+    let options = AppOptions::default()
+        .with_config(switching_config())
+        .with_timing_log(timing.clone());
+    let (handle, app) = open_app_with(cx, service, options);
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+
+    for device in ["mouse", "keyboard"] {
+        assert_eq!(
+            events_of(&events, device),
+            [format!("switch {device}"), format!("read {device}")]
+        );
+    }
+    assert!(!has_unconfirmed(cx, &app));
+    let lines: Vec<String> = timing
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(" op=switch_write "))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for model in ["Lamzu Atlantis", "ATK RS7"] {
+        let line = lines.iter().find(|line| line.contains(model));
+        assert!(
+            line.is_some_and(|line| line.contains(" ok=true ")),
+            "{model}: {lines:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_game_that_closes_mid_switch_is_reverted_before_the_one_read_back(cx: &mut TestAppContext) {
+    let (service, events) = DeferringService::new();
+    let system = Arc::new(RecordingSystem::new());
+    let timing = TimingLog::in_memory();
+    let options = AppOptions::default()
+        .with_config(switching_config())
+        .with_system(system.clone())
+        .with_timing_log(timing.clone());
+    let (handle, app) = open_app_with(cx, service, options);
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+
+    app.update(cx, |app, cx| {
+        app.handle_running_exes(&running, cx);
+        app.handle_running_exes(&HashSet::new(), cx);
+    });
+    settle(cx, handle);
+
+    assert_eq!(
+        events_of(&events, "mouse"),
+        ["switch mouse", "switch mouse", "read mouse"]
+    );
+    assert_eq!(active_slot(cx, &app, &mouse()), Some(0));
+    assert!(!has_unconfirmed(cx, &app));
+    let sent = system.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "Desktop / Default — Presets restored");
+    // The mouse answered both detections.
+    let mouse_lines = timing
+        .lines()
+        .iter()
+        .filter(|line| line.contains(" op=switch_write ") && line.contains("Lamzu Atlantis"))
+        .count();
+    assert_eq!(mouse_lines, 2);
+}
+
+#[gpui_kit::test]
+fn a_refresh_during_a_switch_leaves_nothing_unconfirmed(cx: &mut TestAppContext) {
+    let (service, _) = DeferringService::new();
+    let options = AppOptions::default().with_config(switching_config());
+    let (handle, app) = open_app_with(cx, service, options);
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+
+    app.update(cx, |app, cx| {
+        app.handle_running_exes(&running, cx);
+        app.refresh(cx);
+    });
+    settle(cx, handle);
+
+    assert!(!has_unconfirmed(cx, &app));
+    assert!(cx.update(|cx| !app.read(cx).has_pending_writes()));
+}
+
+#[gpui_kit::test]
+fn a_device_lost_during_its_read_back_is_reported(cx: &mut TestAppContext) {
+    let (mut service, events) = DeferringService::new();
+    service.loses_read_back = true;
+    let options = AppOptions::default().with_config(switching_config());
+    let (handle, app) = open_app_with(cx, service, options);
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+
+    assert!(cx.update(|cx| app.read(cx).banner().is_some()));
+    assert!(!has_unconfirmed(cx, &app));
+    assert_eq!(
+        events_of(&events, "mouse"),
+        ["switch mouse", "read mouse"],
+        "a failed read-back is not repeated"
+    );
+}
+
+type Notify = Box<dyn Fn() + Send>;
+
+/// Hands the test the callback a real foreground hook would call.
+#[derive(Default)]
+struct HookedSystem {
+    on_change: Mutex<Option<Notify>>,
+}
+
+impl HookedSystem {
+    fn change_foreground(&self) {
+        (self.on_change.lock().unwrap().as_ref().expect("hooked"))();
+    }
+}
+
+impl agnoperiph::system::SystemIntegration for HookedSystem {
+    fn set_start_with_windows(&self, _enabled: bool, _minimized: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn is_start_with_windows_enabled(&self) -> bool {
+        false
+    }
+
+    fn save_config(&self, _config: &agnoperiph::game_profiles::AppConfig) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn send_notification(&self, _title: &str, _body: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn open_url(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn launch_installer(&self, _path: &std::path::Path) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn watch_foreground(&self, on_change: Notify) -> Option<agnoperiph::system::ForegroundWatch> {
+        *self.on_change.lock().unwrap() = Some(on_change);
+        Some(Box::new(()))
+    }
+}
+
+#[gpui_kit::test]
+fn a_foreground_change_checks_for_games_once_per_burst_before_the_poll(cx: &mut TestAppContext) {
+    use agnoperiph::game_profiles::{AppConfig, GameProfile};
+
+    // This test's own process stands in for the running game.
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let mut config = AppConfig::default();
+    config.upsert_game_profile(GameProfile::new(
+        "self",
+        "Self",
+        name,
+        exe.to_string_lossy(),
+    ));
+    let system = Arc::new(HookedSystem::default());
+    let options = AppOptions::default()
+        .with_config(config)
+        .with_system(system.clone())
+        .with_process_watcher(true);
+    let (handle, app) = open_app_with(cx, MockPeripheralService::new(), options);
+    let checks = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).process_checks());
+    assert_eq!(checks(cx), 0);
+
+    system.change_foreground();
+    settle(cx, handle);
+    // Alt-tabbing on through other windows while the check is pending.
+    for _ in 0..5 {
+        system.change_foreground();
+    }
+    settle(cx, handle);
+    assert_eq!(checks(cx), 0);
+    cx.executor().advance_clock(FOREGROUND_DEBOUNCE);
+    settle(cx, handle);
+
+    assert_eq!(checks(cx), 1);
+    assert_eq!(
+        cx.update(|cx| app.read(cx).active_game().map(str::to_owned)),
+        Some("self".to_owned())
+    );
+
+    // The poll keeps its own interval.
+    cx.executor()
+        .advance_clock(PROCESS_POLL_INTERVAL.saturating_sub(FOREGROUND_DEBOUNCE));
+    settle(cx, handle);
+    assert_eq!(checks(cx), 2);
 }

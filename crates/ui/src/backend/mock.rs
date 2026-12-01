@@ -1070,6 +1070,7 @@ fn lamzu_atlantis_snapshot() -> DeviceSnapshot {
         warnings: Vec::new(),
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 
@@ -1167,6 +1168,7 @@ fn atk_rs7_snapshot() -> DeviceSnapshot {
         warnings: Vec::new(),
         is_preview: false,
         is_loading: false,
+        is_unconfirmed: false,
     }
 }
 

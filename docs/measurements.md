@@ -47,7 +47,9 @@ Each line is `ts_ms=<unix ms> op=<name> ms=<duration>` followed by `key=value` p
 | `apply` | One setting change, including its read-back. The app sends single edits here. |
 | `apply_batch` | Two or more changes applied as one job. |
 | `reopen_device` | Closing and reopening a device, including the backoff sleeps. |
-| `game_switch` | From the poll that detects a game starting or stopping until every automatic switch has settled. |
+| `game_switch` | From the check that detects a game starting or stopping until every automatic switch's writes have settled. |
+| `switch_write` | One device: from that detection until its last write for the switch returned. |
+| `read_back` | The full read after a profile switch, run once no further switch is queued for the device. |
 
 | Key | Meaning |
 | --- | --- |
@@ -58,6 +60,7 @@ Each line is `ts_ms=<unix ms> op=<name> ms=<duration>` followed by `key=value` p
 | `dry_run` | `true` means writes never reached the device. Do not use these as a baseline. |
 | `changes`, `change` | Number of changes in a batch, or the kind of a single change. |
 | `attempts`, `ok`, `usb_reset` | How a reopen went. |
+| `writes`, `ok` (`switch_write`) | Settings changes sent to that device, and whether all of them succeeded. |
 | `writes`, `failed`, `deferred` | Switch jobs run, jobs that failed, and devices held back by unsaved edits or a failed read. |
 | `devices`, `warned`, `warnings` | Devices listed, devices with a read warning, and warnings of one read. |
 
@@ -72,9 +75,16 @@ Notes:
   line's `ms`, `tx` and `rx`.
 - Operation lines do not say whether the operation succeeded. Leave out any that the app
   reported an error for.
-- `game_switch` excludes the time before the process poll notices the game.
+- `game_switch` excludes the time before a process check notices the game. A check runs every
+  1.5 s, and 150 ms after the foreground window changes.
+- A profile switch's `apply` or `apply_batch` line, and so `game_switch` and `switch_write`,
+  excludes the read-back, which logs as `read_back`. A switch that changes the polling rate or
+  extreme mode, or that had to reopen the device, still reads back inside its own line.
+- Lines from before the read-back was split off are not comparable with these.
+- A device that switches later, because it was loading or had unsaved edits, counts that wait
+  in `switch_write`. A device already on its preset logs no `switch_write` line.
 - Reports that a driver drains from the input queue before a request are not counted.
-- Mock mode (`--mock`) logs `first_device`, `full_snapshot` and `game_switch` only.
+- Mock mode (`--mock`) logs `first_device`, `full_snapshot`, `game_switch` and `switch_write` only.
 - For startup latency, compare `first_device` with `full_snapshot`. Before progressive
   loading, `refresh` covered the full reads too, so older `refresh` lines are comparable
   with `full_snapshot`, not with the new `refresh`.
