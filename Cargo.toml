@@ -81,3 +81,10 @@ opt-level = 1
 
 [profile.dev.package.agnoperiph]
 opt-level = 1
+
+# `panic` stays at unwind: the `lock` helpers in crates/ui recover poisoned mutexes.
+[profile.release]
+lto = true
+codegen-units = 1
+# rustc ignores this on MSVC: symbols live in the PDB, which the installer does not ship.
+strip = true
