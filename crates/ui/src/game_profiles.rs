@@ -12,9 +12,9 @@ use agnoperiph_core::{
     DeviceId, DksBinding, KeyHallEffectConfig, KeyboardConfigSnapshot, ModTapBinding, ProfileSlot,
     RapidSwitchPair, RgbZoneState, SocdPair, ToggleKeyBinding, TravelHundredthsMm,
 };
+use agnoperiph_winsys::processes::ProcessNames;
 use gpui_kit::component::ThemeMode;
 use serde::{Deserialize, Serialize};
-use sysinfo::{ProcessesToUpdate, System};
 
 use crate::design::Accent;
 
@@ -513,44 +513,48 @@ pub fn normalize_exe_name(input: &str) -> String {
     leaf.to_ascii_lowercase()
 }
 
-/// Lightweight native Windows process watcher using `sysinfo` (no subprocess spawning).
+/// Watches the running processes without opening them, reusing its buffers between polls.
+#[derive(Debug, Default)]
 pub struct ActiveProcessWatcher {
-    system: System,
-}
-
-impl fmt::Debug for ActiveProcessWatcher {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ActiveProcessWatcher")
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for ActiveProcessWatcher {
-    fn default() -> Self {
-        Self::new()
-    }
+    processes: ProcessNames,
+    exes: HashSet<String>,
+    /// The set from the poll before, whose strings the next one takes over.
+    previous: HashSet<String>,
+    lowercased: String,
 }
 
 impl ActiveProcessWatcher {
     pub fn new() -> Self {
-        Self {
-            system: System::new(),
+        Self::default()
+    }
+
+    /// Reads the running processes again. A failed read leaves no executables.
+    pub fn refresh(&mut self) {
+        std::mem::swap(&mut self.exes, &mut self.previous);
+        let Self {
+            processes,
+            exes,
+            previous,
+            lowercased,
+        } = self;
+        let read = processes.for_each(|name| {
+            lowercased.clear();
+            lowercased.push_str(name);
+            lowercased.make_ascii_lowercase();
+            if !exes.contains(lowercased.as_str()) {
+                let exe = previous.take(lowercased.as_str());
+                exes.insert(exe.unwrap_or_else(|| lowercased.clone()));
+            }
+        });
+        previous.clear();
+        if read.is_err() {
+            exes.clear();
         }
     }
 
-    /// Refreshes the running process table and returns lowercased executable filenames.
-    pub fn running_exes(&mut self) -> HashSet<String> {
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing(),
-        );
-        self.system
-            .processes()
-            .values()
-            .filter_map(|proc| proc.name().to_str())
-            .map(str::to_ascii_lowercase)
-            .collect()
+    /// Lowercased executable filenames seen by the last [`Self::refresh`].
+    pub fn running_exes(&self) -> &HashSet<String> {
+        &self.exes
     }
 }
 
@@ -1376,6 +1380,24 @@ fn discover_registry_games() -> Vec<DetectedGame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_matches_a_running_game_and_reuses_its_names() {
+        let own = std::env::current_exe().unwrap();
+        let own = own.to_str().unwrap();
+        let name = normalize_exe_name(own);
+        let mut config = AppConfig::default();
+        config.upsert_game_profile(GameProfile::new("self", "Self", name.to_uppercase(), own));
+        let mut watcher = ActiveProcessWatcher::new();
+
+        watcher.refresh();
+        let first = watcher.running_exes().get(&name).unwrap().as_ptr();
+        assert!(config.match_running_game(watcher.running_exes()).is_some());
+
+        // The string moves between the two sets instead of being allocated again.
+        watcher.refresh();
+        assert_eq!(watcher.running_exes().get(&name).unwrap().as_ptr(), first);
+    }
 
     #[test]
     fn parses_steam_vdf_and_acf_and_epic_manifest() {

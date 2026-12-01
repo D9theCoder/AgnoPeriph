@@ -1591,26 +1591,28 @@ impl AgnoPeriphApp {
                 }) else {
                     break;
                 };
-                let exes = if enabled && has_games {
+                if enabled && has_games {
                     let mut process_table =
                         watcher.take().unwrap_or_else(ActiveProcessWatcher::new);
-                    let (process_table, exes) = cx
+                    let process_table = cx
                         .background_spawn(async move {
-                            let exes = process_table.running_exes();
-                            (process_table, exes)
+                            process_table.refresh();
+                            process_table
                         })
                         .await;
                     watcher = Some(process_table);
-                    exes
                 } else {
                     watcher = None;
                     if !enabled || !has_defaults {
                         continue;
                     }
-                    HashSet::new()
-                };
+                }
+                let none = HashSet::new();
+                let exes = watcher
+                    .as_ref()
+                    .map_or(&none, ActiveProcessWatcher::running_exes);
                 if this
-                    .update(cx, |this, cx| this.handle_running_exes(&exes, cx))
+                    .update(cx, |this, cx| this.handle_running_exes(exes, cx))
                     .is_err()
                 {
                     break;

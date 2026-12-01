@@ -5,3 +5,4 @@
 //! `#![forbid(unsafe_code)]`.
 
 pub mod instance;
+pub mod processes;

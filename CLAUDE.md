@@ -69,7 +69,7 @@ crates/ui            ─────▶ crates/winsys
 | `crates/drivers/driver-endgame-gear` | `agnoperiph-driver-endgame-gear` | Endgame Gear OP1/XM2 8K & 4K Wireless mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-wooting` | `agnoperiph-driver-wooting` | Wooting Hall Effect keyboards (`VID 0x31E3`). | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-via` | `agnoperiph-driver-via` | QMK / VIA Raw HID keyboards (`0xFF60:0x0061`). | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
-| `crates/winsys` | `agnoperiph-winsys` | Safe wrappers over Win32 calls, one module per facility (`instance`: single running instance and show requests). The only crate allowed to use `unsafe`. | `windows-sys`. No workspace crates. |
+| `crates/winsys` | `agnoperiph-winsys` | Safe wrappers over Win32 calls, one module per facility (`instance`: single running instance and show requests; `processes`: running process names from a Toolhelp32 snapshot). The only crate allowed to use `unsafe`. | `windows-sys`. No workspace crates. |
 | `crates/cli` | `agnoperiph-cli` | Headless CLI (`list`, `probe`, `get`, `set`, `--dry-run`, `--trace-hex`, `--json`). | `agnoperiph-core`, `agnoperiph-transport`, drivers, `clap`, `anyhow`, `serde_json`, `tracing-subscriber`. `#![forbid(unsafe_code)]`. |
 | `crates/ui` | `agnoperiph` | Native Windows GPU frontend (active workspace member). | **`gpui-kit = "0.11.0"`** (single UI dependency), `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-winsys`, drivers. `#![forbid(unsafe_code)]`. |
 
