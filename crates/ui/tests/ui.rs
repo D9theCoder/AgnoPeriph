@@ -3547,3 +3547,102 @@ fn switching_keyboards_does_not_replay_the_old_selection(cx: &mut TestAppContext
     // The same matrix position on another keyboard starts at rest, not on its way up.
     assert_eq!(cap_depth(cx, handle, KEY_Q), up);
 }
+
+/// Writes the config to a real file and reports each finished save.
+struct DiskSystem {
+    path: std::path::PathBuf,
+    finished: std::sync::mpsc::Sender<()>,
+}
+
+impl agnoperiph::system::SystemIntegration for DiskSystem {
+    fn set_start_with_windows(&self, _enabled: bool, _minimized: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn is_start_with_windows_enabled(&self) -> bool {
+        false
+    }
+
+    fn save_config(&self, config: &agnoperiph::game_profiles::AppConfig) -> Result<(), String> {
+        let result = config.save_to(&self.path);
+        let _ = self.finished.send(());
+        result
+    }
+
+    fn send_notification(&self, _title: &str, _body: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn open_url(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn launch_installer(&self, _path: &std::path::Path) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+#[gpui_kit::test]
+fn damaged_config_is_not_saved_over_until_the_user_replaces_it(cx: &mut TestAppContext) {
+    use agnoperiph::game_profiles::AppConfig;
+
+    let dir = std::env::temp_dir().join(format!("agnoperiph-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    let damaged = br#"{"auto_switch_enabled": false, "game_profiles": [{"id": "cs2""#;
+    std::fs::write(&path, damaged).unwrap();
+    let error = AppConfig::load(Some(&path)).unwrap_err();
+
+    let (finished, saves) = std::sync::mpsc::channel();
+    let system = Arc::new(DiskSystem {
+        path: path.clone(),
+        finished,
+    });
+    let options = AppOptions::default()
+        .with_system(system)
+        .with_config_error(Some(error));
+    let (handle, app) = open_app_with(cx, MockPeripheralService::new(), options);
+
+    // The notice outlives the first device scan, and a changed setting stays in memory.
+    assert!(exists(cx, handle, "config-replace"));
+    app.update(cx, |app, cx| app.set_close_to_tray(false, cx));
+    settle(cx, handle);
+    // Saves run on their own thread, so give a wrongly started one time to finish.
+    assert!(saves.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+    click(cx, handle, "config-replace");
+    saves
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacing the file saves the config");
+    assert!(!AppConfig::load(Some(&path)).unwrap().close_to_tray);
+    assert_eq!(std::fs::read(dir.join("config.json.bak")).unwrap(), damaged);
+    assert!(!exists(cx, handle, "config-replace"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
+fn unreadable_config_offers_no_replacement_and_is_never_saved_over(cx: &mut TestAppContext) {
+    use agnoperiph::game_profiles::ConfigLoadError;
+
+    let dir = std::env::temp_dir().join(format!("agnoperiph-unreadable-{}", std::process::id()));
+    let path = dir.join("config.json");
+    let error = ConfigLoadError::Unreadable {
+        path: path.clone(),
+        reason: "Access is denied.".to_owned(),
+    };
+    let (finished, saves) = std::sync::mpsc::channel();
+    // Nothing should be written to this path: a save would be reported on the channel.
+    let system = Arc::new(DiskSystem { path, finished });
+    let options = AppOptions::default()
+        .with_system(system)
+        .with_config_error(Some(error));
+    let (handle, app) = open_app_with(cx, MockPeripheralService::new(), options);
+
+    assert!(!exists(cx, handle, "config-replace"));
+    app.update(cx, |app, cx| app.set_close_to_tray(false, cx));
+    settle(cx, handle);
+    assert!(saves.recv_timeout(Duration::from_millis(200)).is_err());
+    cx.update(|cx| assert!(app.read(cx).config_load_error().is_some()));
+}

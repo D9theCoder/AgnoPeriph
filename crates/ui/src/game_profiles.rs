@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use agnoperiph_core::{
@@ -229,6 +230,80 @@ fn default_true() -> bool {
     true
 }
 
+/// Why a configuration file that exists could not be loaded.
+///
+/// The file is left untouched. The app must not save over it before the user knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigLoadError {
+    /// The file could not be read, so no copy of it exists either.
+    Unreadable { path: PathBuf, reason: String },
+    /// The file does not parse. `backup` is the copy of it, or why none could be made.
+    Damaged {
+        path: PathBuf,
+        reason: String,
+        backup: Result<PathBuf, String>,
+    },
+}
+
+impl ConfigLoadError {
+    /// Whether the file can be replaced without losing it, because a copy exists.
+    pub fn has_backup(&self) -> bool {
+        matches!(self, Self::Damaged { backup: Ok(_), .. })
+    }
+}
+
+/// `path` with `suffix` appended to its file name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Where [`AppConfig::save_to`] builds the next config. Named per process, so a second
+/// instance can't truncate a file this one is about to rename.
+fn temporary_path(path: &Path) -> PathBuf {
+    sibling(path, &format!(".{}.tmp", std::process::id()))
+}
+
+fn write_synced(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Copies a config that failed to parse to `<name>.bak`, or the next free `<name>.bakN`.
+///
+/// An earlier copy with other contents is never replaced: it may be all that is left of
+/// the user's profiles.
+fn back_up(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let mut number = 0u32;
+    loop {
+        let suffix = if number == 0 {
+            ".bak".to_owned()
+        } else {
+            format!(".bak{number}")
+        };
+        let backup = sibling(path, &suffix);
+        match fs::File::create_new(&backup) {
+            Ok(file) => {
+                if let Err(err) = write_synced(file, bytes) {
+                    let _ = fs::remove_file(&backup);
+                    return Err(err);
+                }
+                return Ok(backup);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                // Starting again with the same bad file must not pile up copies.
+                if fs::read(&backup).is_ok_and(|existing| existing == bytes) {
+                    return Ok(backup);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        number += 1;
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -255,25 +330,49 @@ impl AppConfig {
             .map(|base| base.join("AgnoPeriph").join("config.json"))
     }
 
-    /// Loads config from disk, returning [`Self::default`] when absent or unreadable.
-    pub fn load_or_default(path: Option<&Path>) -> Self {
+    /// Loads config from disk. No path, or no file yet, gives [`Self::default`].
+    ///
+    /// A file that does not parse is copied aside before this returns.
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigLoadError> {
         let Some(path) = path else {
-            return Self::default();
+            return Ok(Self::default());
         };
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(ConfigLoadError::Unreadable {
+                    path: path.to_path_buf(),
+                    reason: err.to_string(),
+                });
+            }
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_slice(&bytes).map_err(|err| ConfigLoadError::Damaged {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+            backup: back_up(path, &bytes).map_err(|err| err.to_string()),
+        })
     }
 
-    /// Saves config cleanly to disk.
+    /// Saves config to disk, replacing the previous file only once the new one is complete.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
         }
         let body =
             serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
-        fs::write(path, body).map_err(|e| format!("write config: {e}"))
+        // Writing over the file in place would leave it truncated after a crash or power cut.
+        let temporary = temporary_path(path);
+        let saved = fs::File::create(&temporary)
+            .and_then(|file| write_synced(file, body.as_bytes()))
+            .map_err(|e| format!("write config: {e}"))
+            .and_then(|()| {
+                fs::rename(&temporary, path).map_err(|e| format!("replace config: {e}"))
+            });
+        if saved.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        saved
     }
 
     /// Returns the display name for one device profile slot, honoring user renames.
@@ -1322,6 +1421,152 @@ mod tests {
         assert_eq!(parsed.name, "Fortnite");
         assert_eq!(parsed.exe_name, "FortniteClient-Win64-Shipping.exe");
         assert_eq!(parsed.source, GameSource::Epic);
+    }
+
+    /// A new empty directory for one test.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agnoperiph-config-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_with_a_game() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.upsert_game_profile(GameProfile::new("cs2", "CS2", "cs2.exe", "cs2.exe"));
+        config
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn saved_config_loads_back_and_leaves_no_temporary_file() {
+        let dir = test_dir("roundtrip");
+        let path = dir.join("config.json");
+        AppConfig::default().save_to(&path).unwrap();
+        config_with_a_game().save_to(&path).unwrap();
+
+        assert_eq!(AppConfig::load(Some(&path)), Ok(config_with_a_game()));
+        assert_eq!(file_names(&dir), ["config.json"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_config_loads_the_defaults_without_a_backup() {
+        let dir = test_dir("missing");
+
+        assert_eq!(
+            AppConfig::load(Some(&dir.join("config.json"))),
+            Ok(AppConfig::default())
+        );
+        assert_eq!(AppConfig::load(None), Ok(AppConfig::default()));
+        assert_eq!(file_names(&dir), Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncated_config_keeps_its_original_bytes() {
+        let dir = test_dir("truncated");
+        let path = dir.join("config.json");
+        config_with_a_game().save_to(&path).unwrap();
+        let mut truncated = fs::read(&path).unwrap();
+        truncated.truncate(truncated.len() / 2);
+        fs::write(&path, &truncated).unwrap();
+
+        let error = AppConfig::load(Some(&path)).unwrap_err();
+        assert!(error.has_backup());
+        let ConfigLoadError::Damaged {
+            backup: Ok(backup), ..
+        } = &error
+        else {
+            panic!("expected a damaged config with a backup, got {error:?}");
+        };
+        assert_eq!(*backup, dir.join("config.json.bak"));
+        assert_eq!(fs::read(&path).unwrap(), truncated);
+        assert_eq!(fs::read(backup).unwrap(), truncated);
+
+        AppConfig::default().save_to(&path).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), truncated);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn earlier_config_backup_is_never_replaced() {
+        let dir = test_dir("backups");
+        let path = dir.join("config.json");
+        fs::write(dir.join("config.json.bak"), "earlier").unwrap();
+        fs::write(&path, "").unwrap();
+
+        // The second start finds the same bad file and reuses its copy.
+        for _ in 0..2 {
+            assert!(AppConfig::load(Some(&path)).unwrap_err().has_backup());
+        }
+
+        assert_eq!(
+            file_names(&dir),
+            ["config.json", "config.json.bak", "config.json.bak1"]
+        );
+        assert_eq!(fs::read(dir.join("config.json.bak")).unwrap(), b"earlier");
+        assert_eq!(fs::read(dir.join("config.json.bak1")).unwrap(), b"");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_config_is_not_mistaken_for_a_missing_one() {
+        let dir = test_dir("unreadable");
+        // A directory in the file's place exists but cannot be read as a file.
+        let path = dir.join("config.json");
+        fs::create_dir(&path).unwrap();
+
+        let error = AppConfig::load(Some(&path)).unwrap_err();
+        assert!(matches!(error, ConfigLoadError::Unreadable { .. }));
+        assert!(!error.has_backup());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_write_leaves_the_previous_config_intact() {
+        let dir = test_dir("failed-write");
+        let path = dir.join("config.json");
+        config_with_a_game().save_to(&path).unwrap();
+        let previous = fs::read(&path).unwrap();
+        // A directory in the temporary file's place makes the write fail.
+        fs::create_dir(temporary_path(&path)).unwrap();
+
+        assert!(AppConfig::default().save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_rename_leaves_the_previous_config_intact() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = test_dir("failed-rename");
+        let path = dir.join("config.json");
+        config_with_a_game().save_to(&path).unwrap();
+        let previous = fs::read(&path).unwrap();
+        // Holding the file without sharing it stops anything from renaming over it.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        assert!(AppConfig::default().save_to(&path).is_err());
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(file_names(&dir), ["config.json"]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -44,7 +44,10 @@ fn main() {
         Arc::new(LiveHidService::new_with_dry_run(start_dry_run))
     };
     let config_path = AppConfig::default_path();
-    let config = AppConfig::load_or_default(config_path.as_deref());
+    let (config, config_error) = match AppConfig::load(config_path.as_deref()) {
+        Ok(config) => (config, None),
+        Err(err) => (AppConfig::default(), Some(err)),
+    };
     let system = Arc::new(WindowsSystem::new(config_path));
 
     let application = gpui_kit::application().with_assets(agnoperiph::icons::AppAssets);
@@ -59,7 +62,9 @@ fn main() {
         gpui_kit::init(cx);
         // The process outlives its window while it sits in the notification area.
         cx.set_quit_mode(QuitMode::Explicit);
-        let options = AppOptions::live(system, config).with_dev_tools(dev_tools);
+        let options = AppOptions::live(system, config)
+            .with_config_error(config_error)
+            .with_dev_tools(dev_tools);
         let app = cx.new(|cx| AgnoPeriphApp::with_options(service, options, cx));
         let shell = Rc::new(RefCell::new(Shell {
             app,

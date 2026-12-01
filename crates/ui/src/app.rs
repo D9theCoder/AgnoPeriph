@@ -36,7 +36,7 @@ use crate::design::{Accent, DISPLAY_FONT, dp};
 use crate::device_watch::DeviceWatch;
 use crate::dirty_bar::ParkedDraft;
 use crate::draft::{ChangeId, DeviceDraft, DraftHistory};
-use crate::game_profiles::{ActiveProcessWatcher, AppConfig, DetectedGame};
+use crate::game_profiles::{ActiveProcessWatcher, AppConfig, ConfigLoadError, DetectedGame};
 use crate::key_tester::{KeyTesterView, TesterUi};
 use crate::smooth_scroll::{ScrollIds, SmoothScroll};
 use crate::system::{DetachedSystem, SystemIntegration};
@@ -205,6 +205,7 @@ type GameDiscovery = Arc<dyn Fn() -> Vec<DetectedGame> + Send + Sync>;
 pub struct AppOptions {
     system: Arc<dyn SystemIntegration>,
     config: AppConfig,
+    config_error: Option<ConfigLoadError>,
     discover_games: GameDiscovery,
     watch_processes: bool,
     watch_hardware: bool,
@@ -229,6 +230,7 @@ impl Default for AppOptions {
         Self {
             system: Arc::new(DetachedSystem),
             config: AppConfig::default(),
+            config_error: None,
             discover_games: Arc::new(Vec::new),
             watch_processes: false,
             watch_hardware: false,
@@ -251,6 +253,7 @@ impl AppOptions {
         Self {
             system,
             config,
+            config_error: None,
             discover_games: Arc::new(crate::game_profiles::discover_installed_games),
             watch_processes: true,
             watch_hardware: true,
@@ -272,6 +275,13 @@ impl AppOptions {
 
     pub fn with_config(mut self, config: AppConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Reports that the saved configuration couldn't be loaded. The app shows a notice and
+    /// saves nothing until the user replaces the file from it.
+    pub fn with_config_error(mut self, error: Option<ConfigLoadError>) -> Self {
+        self.config_error = error;
         self
     }
 
@@ -368,6 +378,8 @@ pub struct AgnoPeriphApp {
     pub(crate) macros_ui: macro_panel::MacroUi,
     pub(crate) games_ui: game_profiles_view::GamesUi,
     pub(crate) config: AppConfig,
+    /// Set while the file on disk couldn't be loaded; nothing is saved over it.
+    pub(crate) config_error: Option<ConfigLoadError>,
     pub(crate) active_game: Option<String>,
     /// Profile slot last confirmed active per device by the Game Profile switcher.
     pub(crate) applied_targets: BTreeMap<String, u8>,
@@ -468,6 +480,7 @@ impl AgnoPeriphApp {
             macros_ui: macro_panel::MacroUi::default(),
             games_ui: game_profiles_view::GamesUi::default(),
             config: options.config,
+            config_error: options.config_error,
             active_game: None,
             applied_targets: BTreeMap::new(),
             auto_switch_retries: BTreeMap::new(),
@@ -1475,6 +1488,9 @@ impl AgnoPeriphApp {
 
     /// Persists the configuration off the UI thread. The newest snapshot always wins.
     pub(crate) fn save_config(&self) {
+        if self.config_error.is_some() {
+            return;
+        }
         let queue = self.config_save.clone();
         {
             let mut state = crate::backend_lock(&queue);
@@ -2120,9 +2136,11 @@ impl AgnoPeriphApp {
     }
 
     fn render_notices(&self, cx: &mut Context<Self>) -> Div {
+        let config_notice = crate::config_notice::render(self, cx);
         let update = crate::updates::render_notice(self, cx);
         v_flex()
             .gap_3()
+            .when_some(config_notice, gpui_kit::ParentElement::child)
             .when_some(update, gpui_kit::ParentElement::child)
             .when_some(self.banner.clone(), |this, banner| {
                 this.child(
@@ -2190,7 +2208,9 @@ impl AgnoPeriphApp {
             .pb(dp(16.))
             .gap(dp(12.))
             .when(
-                self.banner.is_some() || self.update_available().is_some(),
+                self.config_error.is_some()
+                    || self.banner.is_some()
+                    || self.update_available().is_some(),
                 |this| this.child(notices),
             )
             .child(body);

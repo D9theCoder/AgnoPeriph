@@ -22,6 +22,7 @@ use agnoperiph::backend::{
     MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID,
     MockPeripheralService, PeripheralService, UnavailableDevice,
 };
+use agnoperiph::game_profiles::ConfigLoadError;
 use agnoperiph::key_tester::LIVE_POLL_INTERVAL;
 use agnoperiph::{AgnoPeriphApp, AppOptions, KeyboardTab, device_element_id};
 use agnoperiph_core::{ConnectionKind, DeviceId, KeyIndex, KeyTravelSample, TravelHundredthsMm};
@@ -832,6 +833,34 @@ fn capture_unavailable_devices() {
                 service.unplug(&DeviceId::new(MOCK_KEYBOARD_ID));
             }
             let (handle, _) = open_with(&mut cx, service, HEIGHT);
+            set_theme(&mut cx, handle, mode);
+            save(&mut cx, handle, &format!("{name}-{suffix}"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored to write PNGs"]
+fn capture_config_notice() {
+    let mut cx = headless();
+    // Built by hand, so nothing is read from or written to disk.
+    let path = PathBuf::from(r"C:\Users\player\AppData\Roaming\AgnoPeriph\config.json");
+    let damaged = ConfigLoadError::Damaged {
+        backup: Ok(path.with_file_name("config.json.bak")),
+        reason: "EOF while parsing a string at line 12 column 18".to_owned(),
+        path: path.clone(),
+    };
+    let unreadable = ConfigLoadError::Unreadable {
+        reason: "Access is denied. (os error 5)".to_owned(),
+        path,
+    };
+    for (name, error) in [
+        ("config-damaged", damaged),
+        ("config-unreadable", unreadable),
+    ] {
+        let options = AppOptions::default().with_config_error(Some(error));
+        let (handle, _) = open_with_options(&mut cx, MockPeripheralService::new(), HEIGHT, options);
+        for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
             set_theme(&mut cx, handle, mode);
             save(&mut cx, handle, &format!("{name}-{suffix}"));
         }

@@ -15,6 +15,7 @@ pub mod app;
 pub mod backend;
 pub mod battery_alerts;
 mod calibration;
+mod config_notice;
 mod controls;
 pub mod design;
 pub mod device_watch;
