@@ -51,7 +51,7 @@ Each line is `ts_ms=<unix ms> op=<name> ms=<duration>` followed by `key=value` p
 | `tx` | HID reports sent to the device. This is the round trip count. |
 | `rx` | HID reports received, including unrelated ones read while waiting for a reply. |
 | `suppressed` | Writes held back by dry-run mode. |
-| `wait_ms` | Time spent waiting for another device operation to finish. Not part of `ms`. |
+| `wait_ms` | Time spent waiting for a refresh or for this device's earlier operation to finish. Not part of `ms`. |
 | `dry_run` | `true` means writes never reached the device. Do not use these as a baseline. |
 | `changes`, `change` | Number of changes in a batch, or the kind of a single change. |
 | `attempts`, `ok`, `usb_reset` | How a reopen went. |

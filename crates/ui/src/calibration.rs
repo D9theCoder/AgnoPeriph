@@ -115,7 +115,7 @@ impl CalibrationModal {
     fn start(&mut self, cx: &mut Context<Self>) {
         let device = self.device.clone();
         let started = self.app.update(cx, |app, cx| {
-            if app.is_busy()
+            if app.is_busy_for(&device)
                 || app.is_loading()
                 || app.calibration.is_active
                 || app.calibration.is_starting
@@ -163,7 +163,7 @@ impl CalibrationModal {
             if !app.calibration.is_active {
                 return false;
             }
-            if !app.has_pending_writes() {
+            if !app.has_pending_writes_for(&device) {
                 app.enqueue(
                     WriteJob {
                         device,
@@ -216,7 +216,7 @@ impl Render for CalibrationModal {
         };
         let is_active = app.calibration.is_active;
         let is_starting = app.calibration.is_starting;
-        let is_blocked = app.is_busy() || app.is_loading() || is_starting;
+        let is_blocked = app.is_busy_for(&self.device) || app.is_loading() || is_starting;
         let layout = KeyLayout::for_device(&device.info, &he.capabilities);
         let flags = he.snapshot.calibrated_keys.clone();
         let total = layout.rows.iter().map(Vec::len).sum::<usize>();

@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use agnoperiph_core::{
     BatteryStatus, Brightness, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs,
@@ -479,7 +479,8 @@ pub trait PeripheralService: Send + Sync {
 #[derive(Debug)]
 struct SequencedSink {
     log: MemoryPacketSink,
-    next: AtomicU64,
+    /// Held while a frame is numbered and stored, so parallel devices keep the log in order.
+    next: Mutex<u64>,
     frames: FrameCounts,
 }
 
@@ -487,7 +488,7 @@ impl SequencedSink {
     fn new() -> Self {
         Self {
             log: MemoryPacketSink::bounded(PACKET_LOG_CAPACITY),
-            next: AtomicU64::new(1),
+            next: Mutex::new(1),
             frames: FrameCounts::default(),
         }
     }
@@ -495,9 +496,42 @@ impl SequencedSink {
 
 impl PacketSink for SequencedSink {
     fn record(&self, mut entry: PacketTraceEntry) {
-        entry.sequence = self.next.fetch_add(1, Ordering::Relaxed);
         self.frames.observe(&entry);
+        let mut next = lock(&self.next);
+        entry.sequence = *next;
+        *next += 1;
         self.log.record(entry);
+    }
+}
+
+/// The sink of one device's handles. It also counts that device's own frames, so work on
+/// other devices at the same time is not counted with them.
+#[derive(Debug)]
+struct DeviceSink {
+    shared: Arc<SequencedSink>,
+    frames: FrameCounts,
+    recorded: AtomicU64,
+}
+
+impl DeviceSink {
+    fn new(shared: Arc<SequencedSink>) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            frames: FrameCounts::default(),
+            recorded: AtomicU64::new(0),
+        })
+    }
+
+    fn recorded(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
+    }
+}
+
+impl PacketSink for DeviceSink {
+    fn record(&self, entry: PacketTraceEntry) {
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+        self.frames.observe(&entry);
+        self.shared.record(entry);
     }
 }
 
@@ -1431,13 +1465,20 @@ struct LiveDevice {
     /// Active HID handle, or `None` after a transient disconnect while awaiting auto-reopen.
     peripheral: Option<Box<dyn Peripheral>>,
     snapshot: DeviceSnapshot,
+    sink: Arc<DeviceSink>,
 }
+
+type SharedDevice = Arc<Mutex<LiveDevice>>;
 
 struct LiveState {
     dry_run: bool,
-    devices: Vec<LiveDevice>,
+    devices: BTreeMap<DeviceId, SharedDevice>,
+    /// Which device each interface path opened as, so a reconnect leaves the others alone.
+    owners: BTreeMap<String, DeviceId>,
     /// Supported interface paths attached at the last refresh.
     attached: BTreeSet<String>,
+    /// Counts the refreshes that replaced [`Self::attached`].
+    scans: u64,
     unavailable: Vec<Unopened>,
 }
 
@@ -1451,11 +1492,27 @@ struct Unopened {
 /// Real Windows HID backend driving every registered peripheral driver through `hidapi`.
 ///
 /// Starts in dry-run mode. Because each driver fixes dry-run at `open()`, changing the
-/// mode closes every handle under the same lock, so a write can never reach a handle
-/// opened in the other mode.
+/// mode waits for all device work and closes every handle, so a write can never reach a
+/// handle opened in the other mode.
+///
+/// # Lock order
+///
+/// Locks are taken in this order only, and never two device locks at once:
+///
+/// 1. `bus`: shared by work on one device, exclusive while [`refresh`](Self::refresh) or a
+///    dry-run change replaces the handles.
+/// 2. One device's own lock, held for as long as that device is being talked to.
+/// 3. `state`: the device map. Only held to look up or replace entries, never during HID
+///    I/O, enumeration or a sleep.
+///
+/// `last_paths`, the packet log and the enumerator's own lock are leaves: nothing else is
+/// locked while one of them is held.
 pub struct LiveHidService {
     enumerator: Arc<dyn HidEnumerator>,
+    bus: RwLock<()>,
     state: Mutex<LiveState>,
+    /// The wait between reconnect attempts; tests replace it.
+    backoff: Box<dyn Fn(Duration) + Send + Sync>,
     sink: Arc<SequencedSink>,
     timing: TimingLog,
     registry: DeviceRegistry,
@@ -1498,12 +1555,16 @@ impl LiveHidService {
     fn with_enumerator_and_mode(enumerator: Arc<dyn HidEnumerator>, dry_run: bool) -> Self {
         Self {
             enumerator,
+            bus: RwLock::new(()),
             state: Mutex::new(LiveState {
                 dry_run,
-                devices: Vec::new(),
+                devices: BTreeMap::new(),
+                owners: BTreeMap::new(),
                 attached: BTreeSet::new(),
+                scans: 0,
                 unavailable: Vec::new(),
             }),
+            backoff: Box::new(std::thread::sleep),
             sink: Arc::new(SequencedSink::new()),
             timing: TimingLog::default(),
             registry: build_registry(),
@@ -1517,27 +1578,66 @@ impl LiveHidService {
         self
     }
 
-    /// Times an operation that already holds the state lock, so that no other call's frames
-    /// are counted. `queued` is when it began waiting for that lock.
-    fn timed(&self, op: &'static str, queued: Instant, dry_run: bool) -> Span<'_> {
+    /// Times an operation that already holds its locks. `frames` must count only its own
+    /// traffic, and `queued` is when it began waiting for those locks.
+    fn timed<'a>(
+        &self,
+        op: &'static str,
+        frames: &'a FrameCounts,
+        queued: Instant,
+        dry_run: bool,
+    ) -> Span<'a> {
         let waited = queued.elapsed();
-        let mut span = self.timing.span(op).with_frames(&self.sink.frames);
+        let mut span = self.timing.span(op).with_frames(frames);
         span.field("wait_ms", &Millis(waited));
         span.field("dry_run", &dry_run);
         span
     }
 
+    /// Held while working on one device; see the lock order on [`LiveHidService`].
+    fn share_bus(&self) -> RwLockReadGuard<'_, ()> {
+        self.bus.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for all device work to finish and holds new work back.
+    fn claim_bus(&self) -> RwLockWriteGuard<'_, ()> {
+        self.bus.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device's handle and the dry-run mode it was opened in. Call with the bus held.
+    fn lookup(&self, device: &DeviceId) -> CoreResult<(SharedDevice, bool)> {
+        let state = lock(&self.state);
+        let slot = state
+            .devices
+            .get(device)
+            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
+        Ok((Arc::clone(slot), state.dry_run))
+    }
+
     /// Immediately enumerates and opens a fresh driver handle for `device_id` without sleeping,
-    /// trying the path it last opened on before any other.
+    /// trying the path it last opened on before any other. Interfaces of other devices are
+    /// not opened, as they may be in use.
     fn open_matching_peripheral(
         &self,
-        device_id: &DeviceId,
+        current: &LiveDevice,
         dry_run: bool,
     ) -> Option<Box<dyn Peripheral>> {
-        let sink: Arc<dyn PacketSink> = self.sink.clone();
+        let info = &current.snapshot.info;
+        let device_id = &info.id;
+        let sink: Arc<dyn PacketSink> = current.sink.clone();
         let Ok(mut descriptors) = self.enumerator.enumerate() else {
             return None;
         };
+        {
+            let state = lock(&self.state);
+            descriptors.retain(|d| {
+                (d.vid, d.pid) == (info.vid, info.pid)
+                    && state
+                        .owners
+                        .get(&d.path)
+                        .is_none_or(|owner| owner == device_id)
+            });
+        }
         let last_path = lock(&self.last_paths).get(device_id).cloned();
         descriptors.sort_by_key(|d| Some(d.path.as_str()) != last_path.as_deref());
         for descriptor in &descriptors {
@@ -1555,6 +1655,9 @@ impl LiveHidService {
                 continue;
             };
             if peripheral.info().id == *device_id {
+                lock(&self.state)
+                    .owners
+                    .insert(descriptor.path.clone(), device_id.clone());
                 lock(&self.last_paths).insert(device_id.clone(), descriptor.path.clone());
                 return Some(peripheral);
             }
@@ -1562,12 +1665,12 @@ impl LiveHidService {
         None
     }
 
-    /// Re-enumerates and reopens `device_id` after a brief USB reset (such as changing
+    /// Re-enumerates and reopens `current` after a brief USB reset (such as changing
     /// polling rate on an ATK RS7 keyboard) or a stale/suspended HID handle. Retries with
     /// short backoff so the OS HID interface has time to come back online.
     fn reopen_device(
         &self,
-        device_id: &DeviceId,
+        current: &LiveDevice,
         dry_run: bool,
         wait_for_usb_reset: bool,
     ) -> Option<LiveDevice> {
@@ -1576,16 +1679,14 @@ impl LiveHidService {
         } else {
             &[0, 150, 350, 600]
         };
-        let mut span = self
-            .timing
-            .span("reopen_device")
-            .with_frames(&self.sink.frames);
+        let sink = Arc::clone(&current.sink);
+        let mut span = self.timing.span("reopen_device").with_frames(&sink.frames);
         span.field("usb_reset", &wait_for_usb_reset);
         for (attempt, &delay_ms) in delays.iter().enumerate() {
             if delay_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                (self.backoff)(Duration::from_millis(delay_ms));
             }
-            let Some(mut peripheral) = self.open_matching_peripheral(device_id, dry_run) else {
+            let Some(mut peripheral) = self.open_matching_peripheral(current, dry_run) else {
                 continue;
             };
             let snapshot = collect_snapshot(peripheral.as_mut());
@@ -1596,6 +1697,7 @@ impl LiveHidService {
                 return Some(LiveDevice {
                     peripheral: Some(peripheral),
                     snapshot,
+                    sink: Arc::clone(&sink),
                 });
             }
         }
@@ -1609,19 +1711,16 @@ impl LiveHidService {
         device: &DeviceId,
         focus_keys: Option<&[KeyIndex]>,
     ) -> CoreResult<Vec<KeyTravelSample>> {
-        let mut state = lock(&self.state);
-        let dry_run = state.dry_run;
-        let target_ix = state
-            .devices
-            .iter()
-            .position(|d| d.snapshot.info.id == *device)
-            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
+        let _bus = self.share_bus();
+        let (slot, dry_run) = self.lookup(device)?;
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
 
-        if state.devices[target_ix].peripheral.is_none() {
-            let Some(fresh) = self.open_matching_peripheral(device, dry_run) else {
+        if target.peripheral.is_none() {
+            let Some(fresh) = self.open_matching_peripheral(target, dry_run) else {
                 return Err(CoreError::NotConnected(device.to_string()));
             };
-            state.devices[target_ix].peripheral = Some(fresh);
+            target.peripheral = Some(fresh);
         }
 
         let read_once = |peripheral: &mut dyn Peripheral| -> CoreResult<Vec<KeyTravelSample>> {
@@ -1633,7 +1732,7 @@ impl LiveHidService {
         };
 
         let attempt = read_once(
-            state.devices[target_ix]
+            target
                 .peripheral
                 .as_deref_mut()
                 .expect("checked Some above"),
@@ -1643,15 +1742,15 @@ impl LiveHidService {
             Err(err) if is_recoverable_live_error(&err) => {
                 // Close the stale/suspended Windows HID handle before reopening so the OS
                 // releases it cleanly, keeping the device entry intact for automatic retries.
-                state.devices[target_ix].peripheral = None;
-                if let Some(mut fresh) = self.open_matching_peripheral(device, dry_run) {
+                target.peripheral = None;
+                if let Some(mut fresh) = self.open_matching_peripheral(target, dry_run) {
                     let retry = read_once(fresh.as_mut());
                     if let Err(ref retry_err) = retry
                         && is_recoverable_live_error(retry_err)
                     {
                         return retry;
                     }
-                    state.devices[target_ix].peripheral = Some(fresh);
+                    target.peripheral = Some(fresh);
                     return retry;
                 }
                 Err(err)
@@ -1663,24 +1762,20 @@ impl LiveHidService {
     /// Syncs the cached snapshot with the device's onboard settings and returns it with
     /// whether it changed. `None` when there is nothing to read from.
     fn sync_onboard_state(&self, device: &DeviceId) -> CoreResult<Option<(DeviceSnapshot, bool)>> {
-        let mut state = lock(&self.state);
-        let dry_run = state.dry_run;
-        let target_ix = state
-            .devices
-            .iter()
-            .position(|d| d.snapshot.info.id == *device)
-            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
-        if state.devices[target_ix].snapshot.is_preview {
+        let _bus = self.share_bus();
+        let (slot, dry_run) = self.lookup(device)?;
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
+        if target.snapshot.is_preview {
             return Ok(None);
         }
-        if state.devices[target_ix].peripheral.is_none() {
-            let Some(fresh) = self.open_matching_peripheral(device, dry_run) else {
+        if target.peripheral.is_none() {
+            let Some(fresh) = self.open_matching_peripheral(target, dry_run) else {
                 return Ok(None);
             };
-            state.devices[target_ix].peripheral = Some(fresh);
+            target.peripheral = Some(fresh);
         }
 
-        let target = &mut state.devices[target_ix];
         let peripheral = target
             .peripheral
             .as_deref_mut()
@@ -1812,39 +1907,64 @@ impl PeripheralService for LiveHidService {
     }
 
     fn set_dry_run(&self, dry_run: bool) {
-        let mut state = lock(&self.state);
-        state.dry_run = dry_run;
-        state.devices.clear();
-        state.unavailable.clear();
+        let _bus = self.claim_bus();
+        let closed = {
+            let mut state = lock(&self.state);
+            state.dry_run = dry_run;
+            state.owners.clear();
+            state.unavailable.clear();
+            std::mem::take(&mut state.devices)
+        };
+        drop(closed);
     }
 
     fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
         let queued = Instant::now();
-        let mut state = lock(&self.state);
-        let mut span = self.timed("refresh", queued, state.dry_run);
-        state.devices.clear();
-        state.attached.clear();
-        state.unavailable.clear();
+        let _bus = self.claim_bus();
+        let (closed, dry_run) = {
+            let mut state = lock(&self.state);
+            state.owners.clear();
+            state.unavailable.clear();
+            (std::mem::take(&mut state.devices), state.dry_run)
+        };
+        // The old handles close before the new ones open.
+        drop(closed);
+        // Nothing else talks to a device while the bus is claimed, so the shared counts are
+        // this refresh's own.
+        let mut span = self.timed("refresh", &self.sink.frames, queued, dry_run);
 
-        let descriptors = self.enumerator.enumerate()?;
-        let sink: Arc<dyn PacketSink> = self.sink.clone();
+        let descriptors = match self.enumerator.enumerate() {
+            Ok(descriptors) => descriptors,
+            Err(err) => {
+                lock(&self.state).attached.clear();
+                return Err(err.into());
+            }
+        };
+        let matched: Vec<_> = descriptors
+            .iter()
+            .filter_map(|descriptor| {
+                let matched = self
+                    .registry
+                    .match_interface(&descriptor.to_match_descriptor())?;
+                Some((descriptor, matched))
+            })
+            .collect();
+        {
+            let mut state = lock(&self.state);
+            state.attached = matched.iter().map(|(d, _)| d.path.clone()).collect();
+            state.scans += 1;
+        }
+
+        let mut devices: Vec<LiveDevice> = Vec::new();
+        let mut owners = BTreeMap::new();
         let mut unopened = Vec::new();
-
-        for descriptor in &descriptors {
-            let Some(matched) = self
-                .registry
-                .match_interface(&descriptor.to_match_descriptor())
-            else {
-                continue;
-            };
-            state.attached.insert(descriptor.path.clone());
+        for (descriptor, matched) in matched {
+            let sink = DeviceSink::new(Arc::clone(&self.sink));
             // A device that fails to open (busy, asleep, vendor app holding it) is listed
             // as unavailable so one unresponsive interface does not hide every other device.
             let opened = match self.enumerator.open_path(descriptor) {
-                Ok(transport) => {
-                    open_driver(&matched.driver_id, transport, state.dry_run, sink.clone())
-                        .map_err(|err| is_temporary_open_failure(&err, matched.specificity))
-                }
+                Ok(transport) => open_driver(&matched.driver_id, transport, dry_run, sink.clone())
+                    .map_err(|err| is_temporary_open_failure(&err, matched.specificity)),
                 Err(_) => Err(true),
             };
             let mut peripheral = match opened {
@@ -1865,34 +1985,40 @@ impl PeripheralService for LiveHidService {
                     continue;
                 }
             };
-            if state
-                .devices
-                .iter()
-                .any(|device| device.snapshot.info.id == peripheral.info().id)
-            {
+            let id = peripheral.info().id.clone();
+            owners.insert(descriptor.path.clone(), id.clone());
+            if devices.iter().any(|device| device.snapshot.info.id == id) {
                 continue;
             }
-            lock(&self.last_paths).insert(peripheral.info().id.clone(), descriptor.path.clone());
+            lock(&self.last_paths).insert(id, descriptor.path.clone());
             let snapshot = collect_snapshot(peripheral.as_mut());
-            state.devices.push(LiveDevice {
+            devices.push(LiveDevice {
                 peripheral: Some(peripheral),
                 snapshot,
+                sink,
             });
         }
 
         // One device exposes several interfaces: a failed sibling of a working device is
         // not a missing device.
         unopened.retain(|failed| {
-            !state.devices.iter().any(|device| {
+            !devices.iter().any(|device| {
                 device.snapshot.info.vid == failed.descriptor.vid
                     && device.snapshot.info.pid == failed.descriptor.pid
             })
         });
-        state.unavailable = unopened;
-        span.field("devices", &state.devices.len());
-        span.field("unavailable", &state.unavailable.len());
+        span.field("devices", &devices.len());
+        span.field("unavailable", &unopened.len());
 
-        Ok(state.devices.iter().map(|d| d.snapshot.clone()).collect())
+        let snapshots = devices.iter().map(|d| d.snapshot.clone()).collect();
+        let mut state = lock(&self.state);
+        state.owners = owners;
+        state.unavailable = unopened;
+        state.devices = devices
+            .into_iter()
+            .map(|d| (d.snapshot.info.id.clone(), Arc::new(Mutex::new(d))))
+            .collect();
+        Ok(snapshots)
     }
 
     fn unavailable_devices(&self) -> Vec<UnavailableDevice> {
@@ -1907,7 +2033,7 @@ impl PeripheralService for LiveHidService {
     }
 
     fn changed_interfaces(&self) -> CoreResult<Option<BTreeSet<String>>> {
-        let state = lock(&self.state);
+        let scans = lock(&self.state).scans;
         let attached: BTreeSet<String> = self
             .enumerator
             .enumerate()?
@@ -1919,35 +2045,40 @@ impl PeripheralService for LiveHidService {
             })
             .map(|d| d.path)
             .collect();
-        Ok((attached != state.attached).then_some(attached))
+        let state = lock(&self.state);
+        // A refresh that landed meanwhile has seen newer interfaces than this scan.
+        Ok((state.scans == scans && attached != state.attached).then_some(attached))
     }
 
     fn can_open_unavailable(&self) -> bool {
-        let state = lock(&self.state);
-        let sink: Arc<dyn PacketSink> = self.sink.clone();
-        state.unavailable.iter().any(|failed| {
+        let _bus = self.share_bus();
+        let (candidates, dry_run): (Vec<_>, bool) = {
+            let state = lock(&self.state);
+            let candidates = state
+                .unavailable
+                .iter()
+                .map(|failed| (failed.descriptor.clone(), failed.driver_id.clone()))
+                .collect();
+            (candidates, state.dry_run)
+        };
+        let sink: Arc<dyn PacketSink> = DeviceSink::new(Arc::clone(&self.sink));
+        candidates.iter().any(|(descriptor, driver_id)| {
             self.enumerator
-                .open_path(&failed.descriptor)
+                .open_path(descriptor)
                 .ok()
-                .and_then(|transport| {
-                    open_driver(&failed.driver_id, transport, state.dry_run, sink.clone()).ok()
-                })
+                .and_then(|transport| open_driver(driver_id, transport, dry_run, sink.clone()).ok())
                 .is_some()
         })
     }
 
     fn read_battery(&self, device: &DeviceId) -> CoreResult<BatteryStatus> {
-        let mut state = lock(&self.state);
-        let dry_run = state.dry_run;
-        let target_ix = state
-            .devices
-            .iter()
-            .position(|d| d.snapshot.info.id == *device)
-            .ok_or_else(|| CoreError::DeviceNotFound(device.to_string()))?;
-        if state.devices[target_ix].peripheral.is_none() {
-            state.devices[target_ix].peripheral = self.open_matching_peripheral(device, dry_run);
+        let _bus = self.share_bus();
+        let (slot, dry_run) = self.lookup(device)?;
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
+        if target.peripheral.is_none() {
+            target.peripheral = self.open_matching_peripheral(target, dry_run);
         }
-        let target = &mut state.devices[target_ix];
         let Some(peripheral) = target.peripheral.as_deref_mut() else {
             return Err(CoreError::NotConnected(device.to_string()));
         };
@@ -1967,30 +2098,28 @@ impl PeripheralService for LiveHidService {
         change: SettingChange,
     ) -> Result<DeviceSnapshot, ApplyError> {
         let queued = Instant::now();
-        let mut state = lock(&self.state);
-        let dry_run = state.dry_run;
-        let mut span = self.timed("apply", queued, dry_run);
+        let _bus = self.share_bus();
+        let (slot, dry_run) = self.lookup(device).map_err(ApplyError::rejected)?;
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
+        let sink = Arc::clone(&target.sink);
+        let mut span = self.timed("apply", &sink.frames, queued, dry_run);
         span.field("change", &ChangeKind(&change));
-        let target_ix = state
-            .devices
-            .iter()
-            .position(|d| d.snapshot.info.id == *device)
-            .ok_or_else(|| ApplyError::rejected(CoreError::DeviceNotFound(device.to_string())))?;
-        span.text("device", &state.devices[target_ix].snapshot.info.model_name);
+        span.text("device", &target.snapshot.info.model_name);
 
-        if let Err(err) = validate_change(&state.devices[target_ix].snapshot, &change) {
+        if let Err(err) = validate_change(&target.snapshot, &change) {
             return Err(ApplyError::rejected(err));
         }
 
         let is_polling_rate_change = matches!(
-            (&change, &state.devices[target_ix].snapshot.keyboard_config),
+            (&change, &target.snapshot.keyboard_config),
             (SettingChange::KeyboardConfig(next), Some(current))
                 if next.polling_rate != current.snapshot.polling_rate
         );
 
-        if state.devices[target_ix].peripheral.is_none() {
-            if let Some(fresh) = self.open_matching_peripheral(device, dry_run) {
-                state.devices[target_ix].peripheral = Some(fresh);
+        if target.peripheral.is_none() {
+            if let Some(fresh) = self.open_matching_peripheral(target, dry_run) {
+                target.peripheral = Some(fresh);
             } else {
                 return Err(ApplyError::failed_after_send(
                     CoreError::NotConnected(device.to_string()),
@@ -2000,7 +2129,6 @@ impl PeripheralService for LiveHidService {
         }
 
         if matches!(change, SettingChange::PollCalibrationProgress) {
-            let target = &mut state.devices[target_ix];
             let peripheral = target
                 .peripheral
                 .as_deref_mut()
@@ -2015,9 +2143,9 @@ impl PeripheralService for LiveHidService {
             return Ok(target.snapshot.clone());
         }
 
-        let sequence_before = self.sink.next.load(Ordering::Relaxed);
+        let sequence_before = target.sink.recorded();
         if let Err(err) = apply_to_peripheral(
-            state.devices[target_ix]
+            target
                 .peripheral
                 .as_deref_mut()
                 .expect("checked Some above"),
@@ -2025,17 +2153,17 @@ impl PeripheralService for LiveHidService {
         ) {
             // A driver that refuses a write it cannot express (e.g. Wooting's readonly actuation
             // table) fails before tracing any frame; only then is it safe to skip the re-read.
-            let nothing_sent = self.sink.next.load(Ordering::Relaxed) == sequence_before;
+            let nothing_sent = target.sink.recorded() == sequence_before;
             if dry_run || nothing_sent {
                 return Err(ApplyError::rejected(err));
             }
             // Changing USB polling rate resets the keyboard's USB interface immediately; drop the
             // stale handle and reopen it automatically once Windows re-enumerates the device.
             if is_polling_rate_change && is_disconnect_message(&err.to_string()) {
-                state.devices[target_ix].peripheral = None;
-                if let Some(reopened) = self.reopen_device(device, dry_run, true) {
+                target.peripheral = None;
+                if let Some(reopened) = self.reopen_device(target, dry_run, true) {
                     let snap = reopened.snapshot.clone();
-                    state.devices[target_ix] = reopened;
+                    *target = reopened;
                     return Ok(snap);
                 }
                 return Err(ApplyError::failed_after_send(err, None));
@@ -2043,8 +2171,8 @@ impl PeripheralService for LiveHidService {
             // A stale/suspended HID handle (e.g. after hours idle in a game) can fail with a
             // disconnect error; reopen cleanly and retry this write once on the fresh handle.
             if is_disconnect_message(&err.to_string()) {
-                state.devices[target_ix].peripheral = None;
-                if let Some(mut reopened) = self.reopen_device(device, dry_run, false) {
+                target.peripheral = None;
+                if let Some(mut reopened) = self.reopen_device(target, dry_run, false) {
                     let peripheral = reopened
                         .peripheral
                         .as_deref_mut()
@@ -2052,12 +2180,12 @@ impl PeripheralService for LiveHidService {
                     if apply_to_peripheral(peripheral, &change).is_ok() {
                         let snapshot = collect_snapshot(peripheral);
                         reopened.snapshot = snapshot.clone();
-                        state.devices[target_ix] = reopened;
+                        *target = reopened;
                         return Ok(snapshot);
                     }
                     let refreshed = collect_snapshot(peripheral);
                     reopened.snapshot = refreshed.clone();
-                    state.devices[target_ix] = reopened;
+                    *target = reopened;
                     return Err(ApplyError::failed_after_send(err, Some(refreshed)));
                 }
                 return Err(ApplyError::failed_after_send(err, None));
@@ -2065,23 +2193,21 @@ impl PeripheralService for LiveHidService {
             // Frames may have already reached hardware before the failure (e.g. a timeout
             // mid-chunk during a global actuation write); re-read best-effort live state.
             let refreshed = collect_snapshot(
-                state.devices[target_ix]
+                target
                     .peripheral
                     .as_deref_mut()
                     .expect("checked Some above"),
             );
-            state.devices[target_ix].snapshot = refreshed.clone();
+            target.snapshot = refreshed.clone();
             return Err(ApplyError::failed_after_send(err, Some(refreshed)));
         }
 
         if dry_run {
-            let target = &mut state.devices[target_ix];
             apply_change_to_snapshot(&mut target.snapshot, &change);
             target.snapshot.is_preview = true;
             return Ok(target.snapshot.clone());
         }
 
-        let target = &mut state.devices[target_ix];
         let snapshot = read_back(
             target
                 .peripheral
@@ -2093,10 +2219,10 @@ impl PeripheralService for LiveHidService {
         if is_polling_rate_change || has_disconnect_warning(&snapshot) {
             // Device briefly disconnected / re-enumerated (e.g. polling rate change): close the
             // stale HID handle and reopen cleanly so the UI never shows disconnect errors.
-            state.devices[target_ix].peripheral = None;
-            if let Some(reopened) = self.reopen_device(device, dry_run, is_polling_rate_change) {
+            target.peripheral = None;
+            if let Some(reopened) = self.reopen_device(target, dry_run, is_polling_rate_change) {
                 let snap = reopened.snapshot.clone();
-                state.devices[target_ix] = reopened;
+                *target = reopened;
                 return Ok(snap);
             }
             return Err(ApplyError::failed_after_send(
@@ -2105,7 +2231,7 @@ impl PeripheralService for LiveHidService {
             ));
         }
 
-        state.devices[target_ix].snapshot = snapshot.clone();
+        target.snapshot = snapshot.clone();
         Ok(snapshot)
     }
 
@@ -2131,32 +2257,24 @@ impl PeripheralService for LiveHidService {
             .iter()
             .all(|change| matches!(change, SettingChange::Pointer(_)));
         let queued = Instant::now();
-        let mut state = lock(&self.state);
-        let dry_run = state.dry_run;
-        let mut span = self.timed("apply_batch", queued, dry_run);
-        span.field("changes", &total);
-        let Some(target_ix) = state
-            .devices
-            .iter()
-            .position(|d| d.snapshot.info.id == *device)
-        else {
-            return (
-                None,
-                Some((
-                    0,
-                    total,
-                    ApplyError::rejected(CoreError::DeviceNotFound(device.to_string())),
-                )),
-            );
+        let _bus = self.share_bus();
+        let (slot, dry_run) = match self.lookup(device) {
+            Ok(found) => found,
+            Err(err) => return (None, Some((0, total, ApplyError::rejected(err)))),
         };
-        span.text("device", &state.devices[target_ix].snapshot.info.model_name);
+        let mut guard = lock(&slot);
+        let target = &mut *guard;
+        let sink = Arc::clone(&target.sink);
+        let mut span = self.timed("apply_batch", &sink.frames, queued, dry_run);
+        span.field("changes", &total);
+        span.text("device", &target.snapshot.info.model_name);
 
         let mut applied_any = false;
         let mut polling_rate_changed = false;
 
-        if state.devices[target_ix].peripheral.is_none() {
-            if let Some(fresh) = self.open_matching_peripheral(device, dry_run) {
-                state.devices[target_ix].peripheral = Some(fresh);
+        if target.peripheral.is_none() {
+            if let Some(fresh) = self.open_matching_peripheral(target, dry_run) {
+                target.peripheral = Some(fresh);
             } else {
                 return (
                     None,
@@ -2173,15 +2291,13 @@ impl PeripheralService for LiveHidService {
         }
 
         for (ix, change) in changes.into_iter().enumerate() {
-            if let Err(err) = validate_change(&state.devices[target_ix].snapshot, &change) {
+            if let Err(err) = validate_change(&target.snapshot, &change) {
                 let last = if applied_any {
                     if dry_run {
-                        Some(state.devices[target_ix].snapshot.clone())
-                    } else if let Some(peripheral) =
-                        state.devices[target_ix].peripheral.as_deref_mut()
-                    {
+                        Some(target.snapshot.clone())
+                    } else if let Some(peripheral) = target.peripheral.as_deref_mut() {
                         let refreshed = collect_snapshot(peripheral);
-                        state.devices[target_ix].snapshot = refreshed.clone();
+                        target.snapshot = refreshed.clone();
                         Some(refreshed)
                     } else {
                         None
@@ -2193,13 +2309,12 @@ impl PeripheralService for LiveHidService {
             }
 
             let is_polling_rate_change = matches!(
-                (&change, &state.devices[target_ix].snapshot.keyboard_config),
+                (&change, &target.snapshot.keyboard_config),
                 (SettingChange::KeyboardConfig(next), Some(current))
                     if next.polling_rate != current.snapshot.polling_rate
             );
 
             if matches!(change, SettingChange::PollCalibrationProgress) {
-                let target = &mut state.devices[target_ix];
                 let peripheral = target
                     .peripheral
                     .as_deref_mut()
@@ -2223,24 +2338,22 @@ impl PeripheralService for LiveHidService {
                 continue;
             }
 
-            let sequence_before = self.sink.next.load(Ordering::Relaxed);
+            let sequence_before = target.sink.recorded();
             if let Err(err) = apply_to_peripheral(
-                state.devices[target_ix]
+                target
                     .peripheral
                     .as_deref_mut()
                     .expect("checked Some above"),
                 &change,
             ) {
-                let nothing_sent = self.sink.next.load(Ordering::Relaxed) == sequence_before;
+                let nothing_sent = target.sink.recorded() == sequence_before;
                 if dry_run || nothing_sent {
                     let last = if applied_any {
                         if dry_run {
-                            Some(state.devices[target_ix].snapshot.clone())
-                        } else if let Some(peripheral) =
-                            state.devices[target_ix].peripheral.as_deref_mut()
-                        {
+                            Some(target.snapshot.clone())
+                        } else if let Some(peripheral) = target.peripheral.as_deref_mut() {
                             let refreshed = collect_snapshot(peripheral);
-                            state.devices[target_ix].snapshot = refreshed.clone();
+                            target.snapshot = refreshed.clone();
                             Some(refreshed)
                         } else {
                             None
@@ -2251,9 +2364,9 @@ impl PeripheralService for LiveHidService {
                     return (last, Some((ix, total, ApplyError::rejected(err))));
                 }
                 if is_polling_rate_change && is_disconnect_message(&err.to_string()) {
-                    state.devices[target_ix].peripheral = None;
-                    if let Some(reopened) = self.reopen_device(device, dry_run, true) {
-                        state.devices[target_ix] = reopened;
+                    target.peripheral = None;
+                    if let Some(reopened) = self.reopen_device(target, dry_run, true) {
+                        *target = reopened;
                         applied_any = true;
                         polling_rate_changed = true;
                         continue;
@@ -2264,21 +2377,21 @@ impl PeripheralService for LiveHidService {
                     );
                 }
                 if is_disconnect_message(&err.to_string()) {
-                    state.devices[target_ix].peripheral = None;
-                    if let Some(mut reopened) = self.reopen_device(device, dry_run, false) {
+                    target.peripheral = None;
+                    if let Some(mut reopened) = self.reopen_device(target, dry_run, false) {
                         let peripheral = reopened
                             .peripheral
                             .as_deref_mut()
                             .expect("reopened device always has a live peripheral");
                         if apply_to_peripheral(peripheral, &change).is_ok() {
                             apply_change_to_snapshot(&mut reopened.snapshot, &change);
-                            state.devices[target_ix] = reopened;
+                            *target = reopened;
                             applied_any = true;
                             continue;
                         }
                         let refreshed = collect_snapshot(peripheral);
                         reopened.snapshot = refreshed.clone();
-                        state.devices[target_ix] = reopened;
+                        *target = reopened;
                         return (
                             None,
                             Some((
@@ -2294,12 +2407,12 @@ impl PeripheralService for LiveHidService {
                     );
                 }
                 let refreshed = collect_snapshot(
-                    state.devices[target_ix]
+                    target
                         .peripheral
                         .as_deref_mut()
                         .expect("checked Some above"),
                 );
-                state.devices[target_ix].snapshot = refreshed.clone();
+                target.snapshot = refreshed.clone();
                 return (
                     None,
                     Some((
@@ -2311,16 +2424,15 @@ impl PeripheralService for LiveHidService {
             }
 
             applied_any = true;
-            let target = &mut state.devices[target_ix];
             apply_change_to_snapshot(&mut target.snapshot, &change);
             if dry_run {
                 target.snapshot.is_preview = true;
             } else if is_polling_rate_change {
                 polling_rate_changed = true;
                 if ix + 1 < total {
-                    state.devices[target_ix].peripheral = None;
-                    if let Some(reopened) = self.reopen_device(device, dry_run, true) {
-                        state.devices[target_ix] = reopened;
+                    target.peripheral = None;
+                    if let Some(reopened) = self.reopen_device(target, dry_run, true) {
+                        *target = reopened;
                     } else {
                         return (
                             None,
@@ -2339,10 +2451,9 @@ impl PeripheralService for LiveHidService {
         }
 
         if dry_run {
-            return (Some(state.devices[target_ix].snapshot.clone()), None);
+            return (Some(target.snapshot.clone()), None);
         }
 
-        let target = &mut state.devices[target_ix];
         let snapshot = read_back(
             target
                 .peripheral
@@ -2352,10 +2463,10 @@ impl PeripheralService for LiveHidService {
             is_pointer_only,
         );
         if polling_rate_changed || has_disconnect_warning(&snapshot) {
-            state.devices[target_ix].peripheral = None;
-            if let Some(reopened) = self.reopen_device(device, dry_run, polling_rate_changed) {
+            target.peripheral = None;
+            if let Some(reopened) = self.reopen_device(target, dry_run, polling_rate_changed) {
                 let snap = reopened.snapshot.clone();
-                state.devices[target_ix] = reopened;
+                *target = reopened;
                 return (Some(snap), None);
             }
             return (
@@ -2371,7 +2482,7 @@ impl PeripheralService for LiveHidService {
             );
         }
 
-        state.devices[target_ix].snapshot = snapshot.clone();
+        target.snapshot = snapshot.clone();
         (Some(snapshot), None)
     }
 
@@ -2411,6 +2522,8 @@ impl PeripheralService for LiveHidService {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
 
     use agnoperiph_core::{DpiValue, RgbColor, TravelHundredthsMm};
     use agnoperiph_driver_atk::protocol as atk;
@@ -2817,6 +2930,12 @@ mod tests {
         mock.push_input_response(rr);
     }
 
+    fn has_open_handle(service: &LiveHidService, id: &DeviceId) -> bool {
+        let (slot, _) = service.lookup(id).unwrap();
+        let device = lock(&slot);
+        device.peripheral.is_some()
+    }
+
     #[test]
     fn live_service_sync_drops_a_timed_out_handle_and_reopens_it_later() {
         let desc = rs7_descriptor();
@@ -2839,7 +2958,7 @@ mod tests {
             service.sync_hardware_state(&id),
             Err(CoreError::NotConnected(_))
         ));
-        assert!(lock(&service.state).devices[0].peripheral.is_none());
+        assert!(!has_open_handle(&service, &id));
 
         // The change read before the timeout was not committed, so it is still reported.
         let updated = service
@@ -2848,7 +2967,7 @@ mod tests {
             .expect("the reopened handle must report the lighting change");
         let zone0 = &updated.rgb.as_ref().unwrap().snapshot.zones[0];
         assert_eq!(zone0.brightness.percent(), 60);
-        assert!(lock(&service.state).devices[0].peripheral.is_some());
+        assert!(has_open_handle(&service, &id));
     }
 
     #[test]
@@ -3086,6 +3205,8 @@ mod tests {
         transports: Mutex<VecDeque<MockHidTransport>>,
         scans: AtomicU64,
         opened: Mutex<Vec<String>>,
+        /// Parks the next enumeration after it has read the attached interfaces.
+        stall_next: Mutex<Option<Arc<Stall>>>,
     }
 
     impl HotplugEnumerator {
@@ -3106,7 +3227,12 @@ mod tests {
     impl HidEnumerator for HotplugEnumerator {
         fn enumerate(&self) -> TransportResult<Vec<HidDeviceDescriptor>> {
             self.scans.fetch_add(1, Ordering::Relaxed);
-            Ok(lock(&self.attached).clone())
+            let attached = lock(&self.attached).clone();
+            let stall = lock(&self.stall_next).take();
+            if let Some(stall) = stall {
+                stall.wait();
+            }
+            Ok(attached)
         }
 
         fn open_path(
@@ -3531,5 +3657,277 @@ mod tests {
 
         assert_eq!(snapshot.profiles.unwrap().snapshot.active_slot.index(), 1);
         assert_eq!(macro_reads(&service), 32);
+    }
+
+    /// How long a parked thread waits before giving up, so a failing test still ends.
+    const STALL_LIMIT: Duration = Duration::from_secs(10);
+
+    /// Parks threads until the test drops the release handle.
+    struct Stall {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        has_timed_out: AtomicBool,
+    }
+
+    impl Stall {
+        /// The stall, a signal that a thread has parked, and the release handle.
+        fn new() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered, has_entered) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let stall = Self {
+                entered,
+                release: Mutex::new(released),
+                has_timed_out: AtomicBool::new(false),
+            };
+            (Arc::new(stall), has_entered, release)
+        }
+
+        fn wait(&self) {
+            if self.has_timed_out() {
+                return;
+            }
+            let _ = self.entered.send(());
+            let outcome = lock(&self.release).recv_timeout(STALL_LIMIT);
+            if outcome == Err(mpsc::RecvTimeoutError::Timeout) {
+                self.has_timed_out.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn has_timed_out(&self) -> bool {
+            self.has_timed_out.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A mouse that stops replying once `is_broken` is set: its reads park on `stall`, or
+    /// without one fail as a disconnected handle does.
+    struct BrokenTransport {
+        inner: MockHidTransport,
+        is_broken: Arc<AtomicBool>,
+        stall: Option<Arc<Stall>>,
+    }
+
+    impl HidTransport for BrokenTransport {
+        fn descriptor(&self) -> &HidDeviceDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn send_output_report(&mut self, report: &[u8]) -> TransportResult<usize> {
+            self.inner.send_output_report(report)
+        }
+
+        fn read_input_report(
+            &mut self,
+            buf: &mut [u8],
+            timeout: Duration,
+        ) -> TransportResult<usize> {
+            if !self.is_broken.load(Ordering::SeqCst) {
+                return self.inner.read_input_report(buf, timeout);
+            }
+            let Some(stall) = &self.stall else {
+                return Err(TransportError::Io(
+                    "hidapi error: ReadFile: (0x0000048F) The device is not connected.".to_owned(),
+                ));
+            };
+            stall.wait();
+            Err(TransportError::Timeout { timeout_ms: 0 })
+        }
+
+        fn drain_input_reports(&mut self) -> TransportResult<usize> {
+            self.inner.drain_input_reports()
+        }
+
+        fn send_feature_report(&mut self, report: &[u8]) -> TransportResult<()> {
+            self.inner.send_feature_report(report)
+        }
+
+        fn get_feature_report(&mut self, buf: &mut [u8]) -> TransportResult<usize> {
+            self.inner.get_feature_report(buf)
+        }
+    }
+
+    type Port = (HidDeviceDescriptor, Option<Box<dyn HidTransport>>);
+
+    /// One transport per interface, each handed out once.
+    struct PortEnumerator {
+        ports: Mutex<Vec<Port>>,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl HidEnumerator for PortEnumerator {
+        fn enumerate(&self) -> TransportResult<Vec<HidDeviceDescriptor>> {
+            Ok(lock(&self.ports).iter().map(|(d, _)| d.clone()).collect())
+        }
+
+        fn open_path(
+            &self,
+            descriptor: &HidDeviceDescriptor,
+        ) -> TransportResult<Box<dyn HidTransport>> {
+            lock(&self.opened).push(descriptor.path.clone());
+            lock(&self.ports)
+                .iter_mut()
+                .find(|(d, _)| d.path == descriptor.path)
+                .and_then(|(_, transport)| transport.take())
+                .ok_or_else(|| TransportError::OpenFailed {
+                    path: descriptor.path.clone(),
+                    reason: "unplugged".to_owned(),
+                })
+        }
+    }
+
+    struct TwoMice {
+        service: LiveHidService,
+        enumerator: Arc<PortEnumerator>,
+        /// The mouse that breaks, then the one that keeps working.
+        ids: [DeviceId; 2],
+        is_broken: Arc<AtomicBool>,
+    }
+
+    /// Two live mice. The second also answers one motion sync write.
+    fn two_mice(stall: Option<Arc<Stall>>) -> TwoMice {
+        let first = lamzu_descriptor();
+        let second = other_lamzu_descriptor();
+        let scripted = |descriptor: &HidDeviceDescriptor| {
+            let mut mock = MockHidTransport::new(descriptor.clone());
+            push_lamzu_reply(&mut mock, atlantis::Command::ReadFirmwareVersion, &[2, 0]);
+            push_lamzu_full_read(&mut mock, 0, 0);
+            mock
+        };
+        let is_broken = Arc::new(AtomicBool::new(false));
+        let broken = BrokenTransport {
+            inner: scripted(&first),
+            is_broken: Arc::clone(&is_broken),
+            stall,
+        };
+        let mut healthy = scripted(&second);
+        push_lamzu_ack(&mut healthy, atlantis::flash::MOTION_SYNC, 1);
+        push_lamzu_reply(&mut healthy, atlantis::Command::ReadActiveProfile, &[0]);
+        push_lamzu_pointer(&mut healthy, 1);
+
+        let ports: Vec<Port> = vec![
+            (first, Some(Box::new(broken))),
+            (second, Some(Box::new(healthy))),
+        ];
+        let enumerator = Arc::new(PortEnumerator {
+            ports: Mutex::new(ports),
+            opened: Mutex::default(),
+        });
+        let service = LiveHidService::with_enumerator_and_mode(enumerator.clone(), false);
+        let devices = service.refresh().unwrap();
+        let ids = [devices[0].id().clone(), devices[1].id().clone()];
+        lock(&enumerator.opened).clear();
+        TwoMice {
+            service,
+            enumerator,
+            ids,
+            is_broken,
+        }
+    }
+
+    #[test]
+    fn a_silent_device_does_not_delay_a_write_to_another() {
+        let (stall, has_stalled, release) = Stall::new();
+        let mice = two_mice(Some(Arc::clone(&stall)));
+        let [silent, other] = &mice.ids;
+        mice.is_broken.store(true, Ordering::SeqCst);
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| mice.service.read_battery(silent));
+            has_stalled
+                .recv_timeout(STALL_LIMIT)
+                .expect("the first mouse is being read");
+
+            let snapshot = turn_on_motion_sync(&mice.service, other);
+
+            assert!(
+                !stall.has_timed_out(),
+                "the write waited for the silent mouse"
+            );
+            assert_eq!(snapshot.pointer.unwrap().snapshot.motion_sync, Some(true));
+            // A refresh, which would replace the handle in use, has to wait.
+            assert!(mice.service.bus.try_write().is_err());
+            drop(release);
+            assert!(waiting.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn reconnect_waits_hold_no_shared_lock_and_leave_other_devices_alone() {
+        let (stall, has_stalled, release) = Stall::new();
+        let mut mice = two_mice(None);
+        let backoff = Arc::clone(&stall);
+        mice.service.backoff = Box::new(move |_| backoff.wait());
+        let [unplugged, other] = &mice.ids;
+        mice.is_broken.store(true, Ordering::SeqCst);
+
+        std::thread::scope(|scope| {
+            let reconnecting = scope.spawn(|| {
+                let change = SettingChange::Pointer(PointerChange::MotionSync(true));
+                mice.service.apply(unplugged, change)
+            });
+            has_stalled
+                .recv_timeout(STALL_LIMIT)
+                .expect("waiting between reconnect attempts");
+
+            assert!(mice.service.state.try_lock().is_ok());
+            turn_on_motion_sync(&mice.service, other);
+
+            assert!(!stall.has_timed_out(), "the write waited for the reconnect");
+            drop(release);
+            assert!(reconnecting.join().unwrap().is_err());
+        });
+
+        let opened = lock(&mice.enumerator.opened);
+        assert!(
+            opened.iter().all(|path| *path == lamzu_descriptor().path),
+            "{opened:?}"
+        );
+    }
+
+    #[test]
+    fn interfaces_are_listed_without_the_state_lock_and_never_go_back_in_time() {
+        let (stall, has_stalled, release) = Stall::new();
+        let enumerator = Arc::new(HotplugEnumerator::default());
+        let service = LiveHidService::with_enumerator(enumerator.clone());
+        service.refresh().unwrap();
+        enumerator.attach(&[&lamzu_descriptor()]);
+        *lock(&enumerator.stall_next) = Some(stall);
+
+        std::thread::scope(|scope| {
+            let listing = scope.spawn(|| service.changed_interfaces());
+            has_stalled
+                .recv_timeout(STALL_LIMIT)
+                .expect("the scan is enumerating");
+            assert!(service.state.try_lock().is_ok());
+
+            // The mouse leaves and a refresh sees that before the older scan reports it.
+            enumerator.attach(&[]);
+            service.refresh().unwrap();
+            drop(release);
+
+            assert_eq!(listing.join().unwrap().unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn each_device_counts_only_its_own_frames_in_one_ordered_log() {
+        let shared = Arc::new(SequencedSink::new());
+        let first = DeviceSink::new(Arc::clone(&shared));
+        let second = DeviceSink::new(Arc::clone(&shared));
+        let frame = PacketTraceEntry::new(
+            0,
+            "test",
+            agnoperiph_transport::ReportKind::Output,
+            PacketDirection::HostToDevice,
+            PacketOutcome::Transmitted,
+            vec![0],
+        );
+
+        first.record(frame.clone());
+        second.record(frame.clone());
+        first.record(frame);
+
+        assert_eq!((first.recorded(), second.recorded()), (2, 1));
+        let sequences: Vec<u64> = shared.log.snapshot().iter().map(|e| e.sequence).collect();
+        assert_eq!(sequences, [1, 2, 3]);
     }
 }

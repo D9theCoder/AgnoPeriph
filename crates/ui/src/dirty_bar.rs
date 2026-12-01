@@ -169,7 +169,7 @@ impl AgnoPeriphApp {
 
     /// Whether Apply would send something right now.
     pub fn can_apply(&self) -> bool {
-        self.is_dirty() && !self.has_pending_writes() && !self.is_loading()
+        self.is_dirty() && !self.has_pending_writes_here() && !self.is_loading()
     }
 
     pub(crate) fn sync_effective(&mut self) {
@@ -220,7 +220,7 @@ impl AgnoPeriphApp {
         edit: impl FnOnce(&mut DeviceDraft, &DeviceSnapshot),
         cx: &mut Context<Self>,
     ) {
-        if self.has_pending_writes() || self.is_loading() {
+        if self.has_pending_writes_here() || self.is_loading() {
             return;
         }
         let Some(raw) = self.selected_raw().cloned() else {
@@ -256,7 +256,7 @@ impl AgnoPeriphApp {
 
     /// Reverts the most recent edit step.
     pub fn undo_draft(&mut self, cx: &mut Context<Self>) {
-        if self.has_pending_writes() {
+        if self.has_pending_writes_here() {
             return;
         }
         let Some(previous) = self.history.pop() else {
@@ -278,7 +278,7 @@ impl AgnoPeriphApp {
 
     /// Reverts every pending change and offers Undo in a notification.
     pub fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dirty() || self.has_pending_writes() {
+        if !self.is_dirty() || self.has_pending_writes_here() {
             return;
         }
         let Some(device) = self.draft_device.clone() else {
@@ -326,7 +326,7 @@ impl AgnoPeriphApp {
         let Some((device, draft)) = self.discarded.take() else {
             return;
         };
-        if self.selected_device_id() != Some(&device) || self.has_pending_writes() {
+        if self.selected_device_id() != Some(&device) || self.has_pending_writes_for(&device) {
             return;
         }
         let before = self.draft.clone();
@@ -404,7 +404,10 @@ impl AgnoPeriphApp {
             return;
         }
         self.history.end_group();
-        self.after_apply = next;
+        match next {
+            Some(next) => self.after_apply.insert(device.clone(), next),
+            None => self.after_apply.remove(&device),
+        };
         self.apply_failure = None;
         self.is_changes_open = false;
         self.enqueue(
@@ -425,7 +428,7 @@ impl AgnoPeriphApp {
         failed: usize,
         error: &agnoperiph_core::CoreError,
     ) {
-        self.after_apply = None;
+        self.after_apply.remove(device);
         let Some(raw) = self.device(device).cloned() else {
             return;
         };
@@ -767,7 +770,7 @@ pub(crate) fn render(
     let count = changes.len();
     let busy = app.is_busy();
     let can_apply = app.can_apply();
-    let can_undo = app.can_undo_draft() && !app.has_pending_writes();
+    let can_undo = app.can_undo_draft() && !app.has_pending_writes_here();
     let failure = app.apply_failure.clone();
     let dry_run = app.is_dry_run();
     let mut areas: Vec<&str> = changes.iter().map(|c| c.label.as_ref()).collect();

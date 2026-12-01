@@ -229,7 +229,7 @@ impl AgnoPeriphApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_busy() || self.is_loading() {
+        if self.is_busy_for(device) || self.is_loading() {
             return;
         }
         if self.has_unsaved(device) {

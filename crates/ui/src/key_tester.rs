@@ -566,7 +566,7 @@ impl AgnoPeriphApp {
             return PollAction::Stop;
         }
         // None while a write or refresh holds the device.
-        if self.has_pending_writes() || self.is_loading() {
+        if self.has_pending_writes_here() || self.is_loading() {
             self.tester.last_read_elapsed = Duration::ZERO;
             return PollAction::Pause;
         }

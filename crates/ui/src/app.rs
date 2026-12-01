@@ -332,11 +332,22 @@ impl AppOptions {
     }
 }
 
+/// The oldest queued job whose device has no write in flight.
+fn next_startable(
+    queue: &VecDeque<WriteJob>,
+    in_flight: &BTreeMap<DeviceId, JobOrigin>,
+) -> Option<usize> {
+    queue
+        .iter()
+        .position(|job| !in_flight.contains_key(&job.device))
+}
+
 /// The AgnoPeriph main window.
 ///
 /// Owns the loaded device snapshots and all view state. Every service call runs on the
-/// background executor; replies to superseded refreshes are dropped by revision, and
-/// writes run one job at a time from a queue so automatic switches never drop.
+/// background executor; replies to superseded refreshes are dropped by revision. Writes
+/// are queued so automatic switches never drop: each device runs its own jobs one at a
+/// time and in order, without waiting for other devices.
 pub struct AgnoPeriphApp {
     pub(crate) service: Arc<dyn PeripheralService>,
     pub(crate) system: Arc<dyn SystemIntegration>,
@@ -349,14 +360,18 @@ pub struct AgnoPeriphApp {
     has_loaded: bool,
     is_loading: bool,
     queue: VecDeque<WriteJob>,
-    /// Origin of the write in flight. Only one runs at a time and it is never cancelled,
-    /// because a superseded write has still reached the device.
-    in_flight: Option<JobOrigin>,
+    /// Origin of each device's write in flight. A write is never cancelled, because a
+    /// superseded one has still reached the device.
+    in_flight: BTreeMap<DeviceId, JobOrigin>,
+    /// Writes started per device, so a read begun before one is not shown over it.
+    write_counts: BTreeMap<DeviceId, u64>,
     dry_run: bool,
     show_dev_tools: bool,
     is_inspector_open: bool,
     reconnect_attempts: u8,
     banner: Option<Banner>,
+    /// The device whose failed write the banner reports; another's success keeps it.
+    banner_device: Option<DeviceId>,
     pub(crate) releases: Arc<dyn ReleaseSource>,
     pub(crate) updates: UpdateUi,
     packets: Vec<PacketTraceEntry>,
@@ -376,7 +391,7 @@ pub struct AgnoPeriphApp {
     pub(crate) discarded: Option<(DeviceId, DeviceDraft)>,
     /// Why the last Apply stopped early; the dirty bar offers Retry.
     pub(crate) apply_failure: Option<SharedString>,
-    pub(crate) after_apply: Option<AfterApply>,
+    pub(crate) after_apply: BTreeMap<DeviceId, AfterApply>,
     pub(crate) is_changes_open: bool,
     pub(crate) is_shortcuts_open: bool,
     pub(crate) tester: TesterUi,
@@ -459,12 +474,14 @@ impl AgnoPeriphApp {
             has_loaded: false,
             is_loading: false,
             queue: VecDeque::new(),
-            in_flight: None,
+            in_flight: BTreeMap::new(),
+            write_counts: BTreeMap::new(),
             dry_run,
             show_dev_tools: options.show_dev_tools,
             is_inspector_open: options.show_dev_tools,
             reconnect_attempts: 0,
             banner: None,
+            banner_device: None,
             releases: options.releases,
             updates: UpdateUi::default(),
             packets: Vec::new(),
@@ -479,7 +496,7 @@ impl AgnoPeriphApp {
             effective: None,
             discarded: None,
             apply_failure: None,
-            after_apply: None,
+            after_apply: BTreeMap::new(),
             is_changes_open: false,
             is_shortcuts_open: false,
             tester: TesterUi::default(),
@@ -737,13 +754,38 @@ impl AgnoPeriphApp {
         self.is_loading
     }
 
-    /// `true` while a user-visible write is in flight; background polls don't count.
+    /// `true` while a user-visible write to the selected device is in flight; background
+    /// polls don't count.
     pub fn is_busy(&self) -> bool {
-        self.in_flight.as_ref().is_some_and(|o| !o.is_background())
+        self.selected
+            .as_ref()
+            .is_some_and(|device| self.is_busy_for(device))
     }
 
+    pub fn is_busy_for(&self, device: &DeviceId) -> bool {
+        self.in_flight
+            .get(device)
+            .is_some_and(|o| !o.is_background())
+    }
+
+    pub fn is_write_in_flight(&self, device: &DeviceId) -> bool {
+        self.in_flight.contains_key(device)
+    }
+
+    /// Whether any device has a write queued or in flight.
     pub fn has_pending_writes(&self) -> bool {
-        self.in_flight.is_some() || !self.queue.is_empty()
+        !self.in_flight.is_empty() || !self.queue.is_empty()
+    }
+
+    pub fn has_pending_writes_for(&self, device: &DeviceId) -> bool {
+        self.is_write_in_flight(device) || self.queue.iter().any(|job| job.device == *device)
+    }
+
+    /// [`Self::has_pending_writes_for`] the selected device.
+    pub(crate) fn has_pending_writes_here(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|device| self.has_pending_writes_for(device))
     }
 
     pub fn is_inspector_open(&self) -> bool {
@@ -891,7 +933,7 @@ impl AgnoPeriphApp {
             self.keymap_ui.clear_history();
             self.apply_failure = None;
         }
-        self.after_apply = None;
+        self.after_apply.clear();
         // Fresh handles hold whatever the device stores; the switcher re-checks every target.
         // An automatic scan only re-checks devices that left, or it would undo a preset the
         // user picked by hand during a game.
@@ -921,6 +963,7 @@ impl AgnoPeriphApp {
                 self.devices = devices;
                 if !keeps_work {
                     self.banner = None;
+                    self.banner_device = None;
                 }
                 if !is_still_present {
                     self.selected = self.devices.first().map(|d| d.id().clone());
@@ -962,6 +1005,7 @@ impl AgnoPeriphApp {
                 self.parked.clear();
                 self.reset_draft();
                 self.reset_key_selection();
+                self.banner_device = None;
                 self.banner = Some(Banner {
                     title: "Couldn’t scan for devices".into(),
                     message: format!(
@@ -1018,7 +1062,7 @@ impl AgnoPeriphApp {
         );
     }
 
-    /// Queues a write job. Jobs run strictly one after another.
+    /// Queues a write job. A device's jobs run strictly one after another.
     pub(crate) fn enqueue(&mut self, job: WriteJob, cx: &mut Context<Self>) {
         self.queue.push_back(job);
         self.pump_queue(cx);
@@ -1026,25 +1070,26 @@ impl AgnoPeriphApp {
     }
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() || self.is_loading {
-            return;
-        }
-        let Some(job) = self.queue.pop_front() else {
-            return;
-        };
-        self.in_flight = Some(job.origin.clone());
-        match job.origin {
-            // Its writes are worked out only now, from what the keyboard holds.
-            JobOrigin::ProfileSwitch {
-                slot,
-                is_software: true,
-                ..
-            } => self.start_software_switch(job, slot, cx),
-            _ => self.run_job(job, cx),
+        while !self.is_loading
+            && let Some(ix) = next_startable(&self.queue, &self.in_flight)
+            && let Some(job) = self.queue.remove(ix)
+        {
+            self.in_flight
+                .insert(job.device.clone(), job.origin.clone());
+            *self.write_counts.entry(job.device.clone()).or_default() += 1;
+            match job.origin {
+                // Its writes are worked out only now, from what the keyboard holds.
+                JobOrigin::ProfileSwitch {
+                    slot,
+                    is_software: true,
+                    ..
+                } => self.start_software_switch(job, slot, cx),
+                _ => self.run_job(job, cx),
+            }
         }
     }
 
-    /// Writes `job`, which already holds the queue's single in-flight slot.
+    /// Writes `job`, which already holds its device's in-flight slot.
     pub(crate) fn run_job(&self, job: WriteJob, cx: &mut Context<Self>) {
         let service = self.service.clone();
         let WriteJob {
@@ -1072,7 +1117,7 @@ impl AgnoPeriphApp {
         (last, failure): (Option<DeviceSnapshot>, Option<(usize, usize, ApplyError)>),
         cx: &mut Context<Self>,
     ) {
-        self.in_flight = None;
+        self.in_flight.remove(device);
         let has_failed = failure.is_some();
         // A software switch whose preset already matches the keyboard writes nothing.
         let has_written = last.is_some() || has_failed;
@@ -1092,8 +1137,12 @@ impl AgnoPeriphApp {
         }
         match failure {
             None => {
-                if has_written && !origin.is_background() {
+                if has_written
+                    && !origin.is_background()
+                    && self.banner_device.as_ref().is_none_or(|of| of == device)
+                {
                     self.banner = None;
+                    self.banner_device = None;
                 }
                 self.finish_origin(device, origin, cx);
             }
@@ -1158,8 +1207,11 @@ impl AgnoPeriphApp {
         match origin {
             JobOrigin::User(scope) => {
                 match scope {
-                    DraftScope::Macros => self.macros_ui.clear_draft(),
-                    DraftScope::None => {}
+                    // The macro editor belongs to the device on screen.
+                    DraftScope::Macros if self.selected.as_ref() == Some(device) => {
+                        self.macros_ui.clear_draft();
+                    }
+                    DraftScope::Macros | DraftScope::None => {}
                 }
                 // Keep the active software preset synchronized with every confirmed user edit.
                 self.snapshot_active_software_preset(device);
@@ -1167,7 +1219,7 @@ impl AgnoPeriphApp {
             JobOrigin::ApplyDraft { .. } => {
                 self.finish_full_apply(device);
                 self.snapshot_active_software_preset(device);
-                if let Some(next) = self.after_apply.take() {
+                if let Some(next) = self.after_apply.remove(device) {
                     self.run_after_apply(next, cx);
                 }
             }
@@ -1206,7 +1258,9 @@ impl AgnoPeriphApp {
         failure: ApplyError,
         cx: &mut Context<Self>,
     ) {
-        self.paired.cancel_pick();
+        if self.selected.as_ref() == Some(device) {
+            self.paired.cancel_pick();
+        }
         if matches!(origin, JobOrigin::CalibrationStart) {
             self.calibration.is_starting = false;
             self.calibration.is_active = false;
@@ -1289,6 +1343,7 @@ impl AgnoPeriphApp {
                     .insert(device.as_str().to_owned(), *slot);
             }
         }
+        self.banner_device = Some(device.clone());
         self.banner = Some(Banner {
             title: title.into(),
             message: message.into(),
@@ -1566,6 +1621,7 @@ impl AgnoPeriphApp {
                 self.save_config();
             }
             Err(err) => {
+                self.banner_device = None;
                 self.banner = Some(Banner {
                     title: "Couldn’t change Start with Windows".into(),
                     message: format!("{err}.").into(),
@@ -1657,7 +1713,6 @@ impl AgnoPeriphApp {
         if !self.has_window()
             || self.syncing_hardware
             || self.is_loading
-            || self.has_pending_writes()
             || self.is_calibrating()
             || !self.has_loaded
         {
@@ -1672,6 +1727,7 @@ impl AgnoPeriphApp {
                         || d.capabilities.has_keyboard_config()
                         || d.capabilities.has_profiles())
                     && !d.is_preview
+                    && !self.has_pending_writes_for(d.id())
                     && !self.has_unsaved(d.id())
                     && !self.pending_targets.contains(d.id().as_str())
                     && !(self.selected.as_ref() == Some(d.id()) && self.lighting.drag.is_some())
@@ -1684,6 +1740,7 @@ impl AgnoPeriphApp {
 
         self.syncing_hardware = true;
         let revision = self.revision;
+        let write_counts = self.write_counts.clone();
         let service = self.service.clone();
         cx.spawn(async move |this, cx| {
             let updates = cx
@@ -1698,7 +1755,7 @@ impl AgnoPeriphApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_hardware_sync(revision, updates, cx);
+                this.finish_hardware_sync(revision, &write_counts, updates, cx);
             });
         })
         .detach();
@@ -1707,6 +1764,7 @@ impl AgnoPeriphApp {
     fn finish_hardware_sync(
         &mut self,
         revision: u64,
+        write_counts: &BTreeMap<DeviceId, u64>,
         updates: Vec<DeviceSnapshot>,
         cx: &mut Context<Self>,
     ) {
@@ -1719,7 +1777,9 @@ impl AgnoPeriphApp {
         for snapshot in updates {
             let id = snapshot.id().clone();
             if self.is_loading
-                || self.has_pending_writes()
+                || self.has_pending_writes_for(&id)
+                // A write since the read holds newer values.
+                || self.write_counts.get(&id) != write_counts.get(&id)
                 || self.is_calibrating()
                 || self.pending_targets.contains(id.as_str())
                 || self.has_unsaved(&id)
@@ -2056,6 +2116,7 @@ impl AgnoPeriphApp {
 
     fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
         self.banner = None;
+        self.banner_device = None;
         cx.notify();
     }
 
@@ -2064,6 +2125,7 @@ impl AgnoPeriphApp {
         title: impl Into<SharedString>,
         message: impl Into<SharedString>,
     ) {
+        self.banner_device = None;
         self.banner = Some(Banner {
             title: title.into(),
             message: message.into(),
@@ -2596,4 +2658,32 @@ pub(crate) fn muted_note(text: impl Into<SharedString>, theme: &Theme) -> Div {
 pub(crate) fn mm(value: TravelHundredthsMm) -> String {
     let raw = value.as_hundredths();
     format!("{}.{:02}", raw / 100, raw % 100)
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would bring in GPUI's `test` attribute and shadow the standard one.
+    use super::{BTreeMap, DeviceId, JobOrigin, VecDeque, WriteJob, next_startable};
+
+    #[test]
+    fn each_device_runs_its_own_jobs_one_at_a_time_and_in_order() {
+        let job = |device: &str| WriteJob {
+            device: DeviceId::new(device),
+            changes: Vec::new(),
+            origin: JobOrigin::CalibrationPoll,
+        };
+        let mut queue = VecDeque::from([job("a"), job("a"), job("b")]);
+        let mut in_flight = BTreeMap::new();
+        let mut start = |queue: &mut VecDeque<WriteJob>| {
+            let job = queue.remove(next_startable(queue, &in_flight)?)?;
+            in_flight.insert(job.device.clone(), job.origin);
+            Some(job.device)
+        };
+
+        assert_eq!(start(&mut queue), Some(DeviceId::new("a")));
+        // "b" passes the second job for the busy "a".
+        assert_eq!(start(&mut queue), Some(DeviceId::new("b")));
+        assert_eq!(start(&mut queue), None);
+        assert_eq!(queue.len(), 1);
+    }
 }

@@ -4045,3 +4045,29 @@ fn unreadable_config_offers_no_replacement_and_is_never_saved_over(cx: &mut Test
     assert!(saves.recv_timeout(Duration::from_millis(200)).is_err());
     cx.update(|cx| assert!(app.read(cx).config_load_error().is_some()));
 }
+
+#[gpui_kit::test]
+fn a_game_switch_writes_to_both_devices_at_once(cx: &mut TestAppContext) {
+    let (handle, app) = open_app(cx, MockPeripheralService::new());
+    app.update(cx, |app, cx| {
+        let id = app.add_game_profile("Valorant", "VALORANT-Win64-Shipping.exe", "", cx);
+        app.set_game_target(Some(&id), &mouse(), Some(1), cx);
+        app.set_game_target(Some(&id), &keyboard(), Some(3), cx);
+    });
+
+    let running = HashSet::from(["valorant-win64-shipping.exe".to_owned()]);
+    app.update(cx, |app, cx| {
+        app.handle_running_exes(&running, cx);
+        // Neither write has had a chance to finish.
+        assert!(app.is_write_in_flight(&mouse()));
+        assert!(app.is_write_in_flight(&keyboard()));
+    });
+    settle(cx, handle);
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(!app.has_pending_writes());
+        assert_eq!(app.current_slot(&mouse()), Some(1));
+        assert_eq!(app.current_slot(&keyboard()), Some(3));
+    });
+}
