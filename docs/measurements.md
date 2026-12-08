@@ -1,5 +1,8 @@
 # Measuring latency, memory and handles
 
+The December 2026 benchmark includes paired Windows release measurements, raw samples,
+and commands to reproduce the comparison. [Benchmark report](benchmarks/2026-12-08/README.md)
+
 Manual procedure for [issue #14](https://github.com/D9theCoder/AgnoPeriph/issues/14).
 Use the installer built by CI. Before a live HID session, fully exit all vendor apps
 (G Hub, ATK HUB, Lamzu software), including their tray processes.

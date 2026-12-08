@@ -624,6 +624,7 @@ impl AgnoPeriphApp {
     /// The app outlives its window when it runs in the notification area, so this is
     /// called again whenever the window is reopened.
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::design::init_fonts(cx);
         self.window_handle = Some(window.window_handle());
         self.sync_packets();
         self.rebuild_controls(window, cx);

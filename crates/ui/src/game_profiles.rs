@@ -586,13 +586,14 @@ pub fn discover_installed_games() -> Vec<DetectedGame> {
     for game in discover_riot_games() {
         push_unique(game);
     }
-    for game in discover_hoyoplay_games() {
+    let drives = present_drive_roots();
+    for game in discover_hoyoplay_games(&drives) {
         push_unique(game);
     }
     for game in discover_gog_games() {
         push_unique(game);
     }
-    for game in discover_xbox_games() {
+    for game in discover_xbox_games(&drives) {
         push_unique(game);
     }
     for game in discover_game_config_store_games() {
@@ -601,7 +602,7 @@ pub fn discover_installed_games() -> Vec<DetectedGame> {
     for game in discover_registry_games() {
         push_unique(game);
     }
-    for game in discover_common_game_folders() {
+    for game in discover_common_game_folders(&drives) {
         push_unique(game);
     }
 
@@ -779,7 +780,7 @@ pub fn friendly_game_name(exe_path: &Path) -> String {
         .to_owned()
 }
 
-fn discover_hoyoplay_games() -> Vec<DetectedGame> {
+fn discover_hoyoplay_games(roots: &[PathBuf]) -> Vec<DetectedGame> {
     let mut games = Vec::new();
     let known: &[(&str, &str, &[&str])] = &[
         (
@@ -828,9 +829,8 @@ fn discover_hoyoplay_games() -> Vec<DetectedGame> {
         ),
     ];
 
-    let roots = present_drive_roots();
     for &(name, exe_name, rel_paths) in known {
-        'next_game: for root in &roots {
+        'next_game: for root in roots {
             for rel in rel_paths {
                 let candidate = root.join(rel);
                 if candidate.is_file() {
@@ -847,7 +847,7 @@ fn discover_hoyoplay_games() -> Vec<DetectedGame> {
     }
 
     // Also scan any `HoYoPlay\games` directory across drives for additional titles/custom folders.
-    for root in &roots {
+    for root in roots {
         for sub in [r"Program Files\HoYoPlay\games", r"HoYoPlay\games"] {
             let dir = root.join(sub);
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -908,9 +908,9 @@ fn discover_gog_games() -> Vec<DetectedGame> {
     games
 }
 
-fn discover_xbox_games() -> Vec<DetectedGame> {
+fn discover_xbox_games(roots: &[PathBuf]) -> Vec<DetectedGame> {
     let mut games = Vec::new();
-    for root in present_drive_roots() {
+    for root in roots {
         let xbox_dir = root.join("XboxGames");
         let Ok(entries) = fs::read_dir(&xbox_dir) else {
             continue;
@@ -1008,7 +1008,7 @@ fn discover_game_config_store_games() -> Vec<DetectedGame> {
 }
 
 /// Scans standard NVIDIA-App-style game library folders across all fixed drives.
-fn discover_common_game_folders() -> Vec<DetectedGame> {
+fn discover_common_game_folders(roots: &[PathBuf]) -> Vec<DetectedGame> {
     let mut games = Vec::new();
     let library_subs = [
         "Games",
@@ -1019,7 +1019,7 @@ fn discover_common_game_folders() -> Vec<DetectedGame> {
         "EA Games",
         "Origin Games",
     ];
-    for root in present_drive_roots() {
+    for root in roots {
         for sub in library_subs {
             let dir = root.join(sub);
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -1060,44 +1060,48 @@ fn discover_common_game_folders() -> Vec<DetectedGame> {
 }
 
 fn find_primary_exe(dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
-    collect_exes(dir, 0, 3, &mut candidates);
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    candidates.into_iter().next().map(|(_, path)| path)
+    let mut largest = None;
+    find_largest_exe(dir, 3, &mut largest);
+    largest.map(|(_, path)| path)
 }
 
-fn collect_exes(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(u64, PathBuf)>) {
-    if depth > max_depth {
-        return;
-    }
+fn find_largest_exe(dir: &Path, depth_left: usize, largest: &mut Option<(u64, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                let lower = name.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "_commonredist" | "directx" | "redist" | "support" | "__installer" | "engine"
-                ) {
-                    continue;
-                }
-            }
-            collect_exes(&path, depth + 1, max_depth, out);
-        } else if path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            && let Some(name) = path.file_name().and_then(|s| s.to_str())
-        {
-            let lower = name.to_ascii_lowercase();
-            if !is_helper_exe(&lower)
-                && let Ok(meta) = entry.metadata()
+        // Windows supplies the type and size in the directory listing. Only links need
+        // a separate lookup to preserve the existing traversal of directory junctions.
+        let is_dir = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry.path().is_dir(),
+        };
+        let name = entry.file_name();
+        if is_dir {
+            let excluded = [
+                "_commonredist",
+                "directx",
+                "redist",
+                "support",
+                "__installer",
+                "engine",
+            ];
+            if depth_left > 0
+                && !excluded
+                    .iter()
+                    .any(|ignored| name.eq_ignore_ascii_case(ignored))
             {
-                out.push((meta.len(), path));
+                find_largest_exe(&entry.path(), depth_left - 1, largest);
             }
+        } else if Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && let Some(name) = name.to_str()
+            && !is_helper_exe(&name.to_ascii_lowercase())
+            && let Ok(meta) = entry.metadata()
+            && largest.as_ref().is_none_or(|(size, _)| meta.len() > *size)
+        {
+            *largest = Some((meta.len(), entry.path()));
         }
     }
 }
@@ -1329,9 +1333,6 @@ fn discover_registry_games() -> Vec<DetectedGame> {
                 let Ok(sub) = root.open_subkey(&key_name) else {
                     continue;
                 };
-                let Ok(display_name) = sub.get_value::<String, _>("DisplayName") else {
-                    continue;
-                };
                 let Ok(icon) = sub.get_value::<String, _>("DisplayIcon") else {
                     continue;
                 };
@@ -1363,6 +1364,7 @@ fn discover_registry_games() -> Vec<DetectedGame> {
                 }
                 if let Some(exe_name) = icon_path.file_name().and_then(|s| s.to_str())
                     && !is_helper_exe(&exe_name.to_ascii_lowercase())
+                    && let Ok(display_name) = sub.get_value::<String, _>("DisplayName")
                 {
                     games.push(DetectedGame::new(
                         display_name,
@@ -1467,6 +1469,26 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn primary_game_exe_obeys_depth_exclusions_and_size() {
+        let dir = test_dir("primary-exe");
+        let bin = dir.join("Game/Binaries/Win64");
+        fs::create_dir_all(bin.join("deeper")).unwrap();
+        fs::create_dir_all(dir.join("EnGiNe")).unwrap();
+        let winner = bin.join("Play.EXE");
+        fs::write(&winner, [0; 12]).unwrap();
+        fs::write(dir.join("small.exe"), [0; 2]).unwrap();
+        for excluded in [
+            bin.join("deeper/large.exe"),
+            dir.join("EnGiNe/large.exe"),
+            dir.join("Setup.exe"),
+        ] {
+            fs::write(excluded, [0; 64]).unwrap();
+        }
+        assert_eq!(find_primary_exe(&dir), Some(winner));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

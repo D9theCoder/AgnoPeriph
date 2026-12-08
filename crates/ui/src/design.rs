@@ -408,7 +408,6 @@ fn theme_config(mode: ThemeMode, accent: Accent) -> ThemeConfig {
 /// The configs are registered rather than patched onto the live theme, so
 /// [`Theme::change`] (the title bar toggle, tests) keeps the palette.
 pub(crate) fn apply(mode: ThemeMode, accent: Accent, cx: &mut App) {
-    init_fonts(cx);
     let theme = Theme::global_mut(cx);
     theme.light_theme = Rc::new(theme_config(ThemeMode::Light, accent));
     theme.dark_theme = Rc::new(theme_config(ThemeMode::Dark, accent));

@@ -49,6 +49,10 @@ pub use mock::{
 /// Packet frames retained by the live HID packet inspector.
 pub const PACKET_LOG_CAPACITY: usize = 500;
 
+// Reconcile occasionally even without a PnP event: firmware or a waking device can
+// become identifiable on an interface path that Windows kept present throughout.
+const HID_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Pointer capability limits paired with the device's current pointer configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1591,6 +1595,8 @@ struct LiveState {
     owners: BTreeMap<String, DeviceId>,
     /// Supported interface paths attached at the last refresh.
     attached: BTreeSet<String>,
+    /// Native HID notification counter from the last check that agreed with `attached`.
+    hid_revision: Option<(u64, Instant)>,
     /// Counts the refreshes that replaced [`Self::attached`].
     scans: u64,
     unavailable: Vec<Unopened>,
@@ -1625,6 +1631,7 @@ struct Unopened {
 /// locked while one of them is held.
 pub struct LiveHidService {
     enumerator: Arc<dyn HidEnumerator>,
+    interface_revision: fn() -> Option<u64>,
     bus: RwLock<()>,
     state: Mutex<LiveState>,
     /// The wait between reconnect attempts; tests replace it.
@@ -1659,7 +1666,10 @@ impl LiveHidService {
 
     /// Creates a [`LiveHidService`] starting in the requested dry-run mode.
     pub fn new_with_dry_run(dry_run: bool) -> Self {
-        Self::with_enumerator_and_mode(Arc::new(HidapiEnumerator::new()), dry_run)
+        let mut service =
+            Self::with_enumerator_and_mode(Arc::new(HidapiEnumerator::new()), dry_run);
+        service.interface_revision = agnoperiph_winsys::hid_changes::revision;
+        service
     }
 
     /// Creates a [`LiveHidService`] backed by a custom [`HidEnumerator`] (used by real-driver
@@ -1671,12 +1681,14 @@ impl LiveHidService {
     fn with_enumerator_and_mode(enumerator: Arc<dyn HidEnumerator>, dry_run: bool) -> Self {
         Self {
             enumerator,
+            interface_revision: || None,
             bus: RwLock::new(()),
             state: Mutex::new(LiveState {
                 dry_run,
                 devices: BTreeMap::new(),
                 owners: BTreeMap::new(),
                 attached: BTreeSet::new(),
+                hid_revision: None,
                 scans: 0,
                 unavailable: Vec::new(),
             }),
@@ -2061,10 +2073,14 @@ impl PeripheralService for LiveHidService {
         // this refresh's own.
         let mut span = self.timed("refresh", &self.sink.frames, queued, dry_run);
 
+        let hid_revision = (self.interface_revision)();
         let descriptors = match self.enumerator.enumerate() {
             Ok(descriptors) => descriptors,
             Err(err) => {
-                lock(&self.state).attached.clear();
+                let mut state = lock(&self.state);
+                state.attached.clear();
+                state.hid_revision = None;
+                state.scans += 1;
                 return Err(err.into());
             }
         };
@@ -2080,6 +2096,7 @@ impl PeripheralService for LiveHidService {
         {
             let mut state = lock(&self.state);
             state.attached = matched.iter().map(|(d, _)| d.path.clone()).collect();
+            state.hid_revision = hid_revision.map(|revision| (revision, Instant::now()));
             state.scans += 1;
         }
 
@@ -2192,7 +2209,17 @@ impl PeripheralService for LiveHidService {
     }
 
     fn changed_interfaces(&self) -> CoreResult<Option<BTreeSet<String>>> {
-        let scans = lock(&self.state).scans;
+        let revision = (self.interface_revision)();
+        let scans = {
+            let state = lock(&self.state);
+            if let (Some(current), Some((seen, checked))) = (revision, state.hid_revision)
+                && seen == current
+                && checked.elapsed() < HID_RECHECK_INTERVAL
+            {
+                return Ok(None);
+            }
+            state.scans
+        };
         let attached: BTreeSet<String> = self
             .enumerator
             .enumerate()?
@@ -2204,9 +2231,16 @@ impl PeripheralService for LiveHidService {
             })
             .map(|d| d.path)
             .collect();
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         // A refresh that landed meanwhile has seen newer interfaces than this scan.
-        Ok((state.scans == scans && attached != state.attached).then_some(attached))
+        if state.scans == scans {
+            if attached != state.attached {
+                // Keep scanning until the UI confirms the change on its next tick.
+                return Ok(Some(attached));
+            }
+            state.hid_revision = revision.map(|seen| (seen, Instant::now()));
+        }
+        Ok(None)
     }
 
     fn can_open_unavailable(&self) -> bool {
@@ -2759,6 +2793,9 @@ impl LiveHidService {
         (Some(snapshot), None)
     }
 }
+
+#[cfg(test)]
+mod benchmark;
 
 #[cfg(test)]
 mod tests {
@@ -3600,6 +3637,40 @@ mod tests {
         assert!(is_temporary_open_failure(&timeout, 4));
         assert!(!is_temporary_open_failure(&timeout, 3));
         assert!(!is_temporary_open_failure(&rejected, 8));
+    }
+
+    #[test]
+    fn unchanged_hid_revision_skips_enumeration_but_keeps_debouncing_real_changes() {
+        static REVISION: AtomicU64 = AtomicU64::new(0);
+        let enumerator = Arc::new(HotplugEnumerator::default());
+        let mut service = LiveHidService::with_enumerator(enumerator.clone());
+        service.interface_revision = || Some(REVISION.load(Ordering::Relaxed));
+        service.identify(&mut |_| {}).unwrap();
+        let scans = || enumerator.scans.load(Ordering::Relaxed);
+        assert_eq!(service.changed_interfaces().unwrap(), None);
+        assert_eq!(scans(), 1);
+
+        // An unrelated interface event costs one scan, then the watcher is quiet again.
+        REVISION.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(service.changed_interfaces().unwrap(), None);
+        assert_eq!(service.changed_interfaces().unwrap(), None);
+        assert_eq!(scans(), 2);
+
+        let mouse = lamzu_descriptor();
+        enumerator.attach(&[&mouse]);
+        REVISION.fetch_add(1, Ordering::Relaxed);
+        let expected = Some(BTreeSet::from([mouse.path.clone()]));
+        assert_eq!(service.changed_interfaces().unwrap(), expected);
+        assert_eq!(service.changed_interfaces().unwrap(), expected);
+        assert_eq!(scans(), 4);
+        service.identify(&mut |_| {}).unwrap();
+        assert_eq!(service.changed_interfaces().unwrap(), None);
+        assert_eq!(scans(), 5);
+
+        enumerator.attach(&[]);
+        // A missed notification must also recover; advance the last scan's age.
+        lock(&service.state).hid_revision.as_mut().unwrap().1 -= HID_RECHECK_INTERVAL;
+        assert_eq!(service.changed_interfaces().unwrap(), Some(BTreeSet::new()));
     }
 
     #[test]

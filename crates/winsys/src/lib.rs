@@ -5,5 +5,6 @@
 //! `#![forbid(unsafe_code)]`.
 
 pub mod foreground;
+pub mod hid_changes;
 pub mod instance;
 pub mod processes;

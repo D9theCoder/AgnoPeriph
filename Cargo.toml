@@ -45,7 +45,10 @@ anyhow = "1.0.105"
 gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
 clap = { version = "4.6.10", features = ["derive"] }
 hex = "0.4.3"
-hidapi = "2.6.7"
+# Device reads can time out on one worker and the handle can close on another.
+# The native Windows backend cancels outstanding requests across threads and waits
+# for completion before freeing their buffers.
+hidapi = { version = "2.6.7", features = ["windows-native"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
