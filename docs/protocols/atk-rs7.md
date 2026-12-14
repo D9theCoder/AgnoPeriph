@@ -153,6 +153,17 @@ In `api-NHsRvjW6.js` (`Aa.getProfile()` / `Aa.setProfile()`), the DuckBread RS7 
 | **Macro Buffer Chunk** (`$s.create`) | `[0x0F, off_hi, off_lo, sz, data[0..sz]]` | Writes `sz<=28` bytes of QMK/Vial macro stream (`[0x01, 0x02, kc]` down, `[0x01, 0x03, kc]` up, `[0x01, 0x01, kc]` tap, `[0x01, 0x04, (lo+1).min(255), (hi+1).min(255)]` delay, `0x00` macro separator) |
 | **Calibration Start / Finish** (`Qt.start` / `Qt.finish`) | `[0x03, 0x96, 0x18]` / `[0x03, 0x96, 0x19]` | Enters or exits interactive magnetic sensor calibration mode |
 
+### Write pacing
+
+ATK HUB sends each write and waits for its echoed reply before the next one. A software
+profile switch therefore costs one round trip per changed key for actuation and one for Rapid
+Trigger. The single-key commands above carry their own `(row, col)` and the reply echoes the
+request header, so the driver can match replies to requests in order. As an opt-in
+experiment (`AGNOPERIPH_WRITE_WINDOW`, off by default), the driver keeps up to that many
+single-key actuation or Rapid Trigger writes in flight and then reads their replies in
+order. Nothing confirms the keyboard accepts this pacing; it uses no command beyond the table
+above.
+
 ---
 
 ## 5. Evidence (Verbatim Recovered JS Snippets from `ATK HUB v3.2.33`)

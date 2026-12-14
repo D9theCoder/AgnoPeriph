@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agnoperiph::app::{FOREGROUND_DEBOUNCE, LOAD_RETRY_INTERVAL, PROCESS_POLL_INTERVAL};
+use agnoperiph::app::{
+    FOREGROUND_DEBOUNCE, LOAD_RETRY_INTERVAL, PROCESS_POLL_INTERVAL, READ_BACK_SETTLE,
+};
 use agnoperiph::backend::{
     ApplyError, DeviceSnapshot, DeviceWarning, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID,
     MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID, MockPeripheralService, PeripheralService,
@@ -4593,6 +4595,13 @@ fn events_of(events: &Mutex<Vec<String>>, device: &str) -> Vec<String> {
         .collect()
 }
 
+/// Settles, then lets the read-backs a profile switch put off run.
+fn settle_read_backs(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    settle(cx, handle);
+    cx.executor().advance_clock(READ_BACK_SETTLE);
+    settle(cx, handle);
+}
+
 fn has_unconfirmed(cx: &mut TestAppContext, app: &Entity<AgnoPeriphApp>) -> bool {
     cx.update(|cx| app.read(cx).devices().iter().any(|d| d.is_unconfirmed))
 }
@@ -4610,7 +4619,7 @@ fn a_game_switch_logs_each_devices_last_write_and_reads_back_afterwards(cx: &mut
     app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
     settle(cx, handle);
     app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
-    settle(cx, handle);
+    settle_read_backs(cx, handle);
 
     for device in ["mouse", "keyboard"] {
         assert_eq!(
@@ -4635,6 +4644,29 @@ fn a_game_switch_logs_each_devices_last_write_and_reads_back_afterwards(cx: &mut
 }
 
 #[gpui_kit::test]
+fn a_switch_reads_back_only_once_the_device_is_left_alone(cx: &mut TestAppContext) {
+    let (service, events) = DeferringService::new();
+    let options = AppOptions::default().with_config(switching_config());
+    let (handle, app) = open_app_with(cx, service, options);
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    // The full read waits, so a switch right back is not held behind it.
+    assert_eq!(events_of(&events, "keyboard"), ["switch keyboard"]);
+    assert!(has_unconfirmed(cx, &app));
+    assert!(cx.update(|cx| !app.read(cx).has_pending_writes()));
+
+    cx.executor().advance_clock(READ_BACK_SETTLE);
+    settle(cx, handle);
+    assert_eq!(
+        events_of(&events, "keyboard"),
+        ["switch keyboard", "read keyboard"]
+    );
+    assert!(!has_unconfirmed(cx, &app));
+}
+
+#[gpui_kit::test]
 fn a_game_that_closes_mid_switch_is_reverted_before_the_one_read_back(cx: &mut TestAppContext) {
     let (service, events) = DeferringService::new();
     let system = Arc::new(RecordingSystem::new());
@@ -4650,7 +4682,7 @@ fn a_game_that_closes_mid_switch_is_reverted_before_the_one_read_back(cx: &mut T
         app.handle_running_exes(&running, cx);
         app.handle_running_exes(&HashSet::new(), cx);
     });
-    settle(cx, handle);
+    settle_read_backs(cx, handle);
 
     assert_eq!(
         events_of(&events, "mouse"),
@@ -4681,7 +4713,7 @@ fn a_refresh_during_a_switch_leaves_nothing_unconfirmed(cx: &mut TestAppContext)
         app.handle_running_exes(&running, cx);
         app.refresh(cx);
     });
-    settle(cx, handle);
+    settle_read_backs(cx, handle);
 
     assert!(!has_unconfirmed(cx, &app));
     assert!(cx.update(|cx| !app.read(cx).has_pending_writes()));
@@ -4696,7 +4728,7 @@ fn a_device_lost_during_its_read_back_is_reported(cx: &mut TestAppContext) {
     let running = HashSet::from(["cs2.exe".to_owned()]);
 
     app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
-    settle(cx, handle);
+    settle_read_backs(cx, handle);
 
     assert!(cx.update(|cx| app.read(cx).banner().is_some()));
     assert!(!has_unconfirmed(cx, &app));
@@ -4926,14 +4958,36 @@ impl PeripheralService for StallsOnKeyE {
         device: &DeviceId,
         change: SettingChange,
     ) -> Result<DeviceSnapshot, ApplyError> {
-        let is_key_e = matches!(
-            change,
+        let key_e = KeyIndex::new(KEY_E);
+        // A switch writes keys that share a value as one change, so E may arrive with others.
+        let before_e = match &change {
             SettingChange::Actuation {
                 target: agnoperiph::backend::ActuationTarget::Key(key),
                 ..
-            } if key == KeyIndex::new(KEY_E)
-        );
-        if is_key_e && *self.armed.lock().unwrap() {
+            } if *key == key_e => Some((Vec::new(), None)),
+            SettingChange::ActuationMany { keys, point } if keys.contains(&key_e) => Some((
+                keys.iter()
+                    .copied()
+                    .take_while(|&key| key != key_e)
+                    .collect(),
+                Some(*point),
+            )),
+            _ => None,
+        };
+        if let Some((keys, point)) = before_e
+            && *self.armed.lock().unwrap()
+        {
+            // The keys sent before E landed.
+            for key in keys {
+                let point = point.expect("only a batch has keys before E");
+                self.inner.apply(
+                    device,
+                    SettingChange::Actuation {
+                        target: agnoperiph::backend::ActuationTarget::Key(key),
+                        point,
+                    },
+                )?;
+            }
             let current = self
                 .inner
                 .refresh()

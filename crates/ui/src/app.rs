@@ -54,13 +54,18 @@ use crate::{
 /// How often the process watcher looks for configured games.
 pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 /// How long a foreground change waits before the process check it asks for, so that a burst
-/// such as alt-tabbing through windows is checked once.
-pub const FOREGROUND_DEBOUNCE: Duration = Duration::from_millis(150);
+/// such as alt-tabbing through windows is checked once. Kept short: it adds to every switch
+/// that follows a window change.
+pub const FOREGROUND_DEBOUNCE: Duration = Duration::from_millis(50);
 /// With focus-based switching, how long another window has to stay in front before a game
 /// that is still running gives up its presets, so a quick look elsewhere switches nothing.
 pub const FOCUS_LEAVE_DELAY: Duration = Duration::from_secs(1);
 /// How often wired peripherals are checked for direct onboard edits (e.g. `Fn + RGB`, Win Lock).
 pub const HARDWARE_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a device's full read after a profile switch waits for the device to be left
+/// alone. The read takes over a hundred round trips on an ATK RS7, and a switch back (an
+/// alt-tab and return) queued behind it would wait for all of them.
+pub const READ_BACK_SETTLE: Duration = Duration::from_secs(3);
 /// The wait before asking again for a full read that couldn't run yet.
 pub const LOAD_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -489,6 +494,9 @@ pub struct AgnoPeriphApp {
     game_detected: Option<Instant>,
     /// The detection each device's last logged switch answered.
     switch_logged: BTreeMap<DeviceId, Instant>,
+    /// When each device's last profile switch finished, by the executor's clock; its
+    /// read-back waits [`READ_BACK_SETTLE`] after it.
+    switch_settled: BTreeMap<DeviceId, Instant>,
     process_checks: usize,
     load_timing: LoadTiming,
     pub(crate) calibration: calibration::CalibrationUi,
@@ -594,6 +602,7 @@ impl AgnoPeriphApp {
             switch_timing: None,
             game_detected: None,
             switch_logged: BTreeMap::new(),
+            switch_settled: BTreeMap::new(),
             process_checks: 0,
             load_timing: LoadTiming::default(),
             calibration: calibration::CalibrationUi::default(),
@@ -1358,14 +1367,20 @@ impl AgnoPeriphApp {
     }
 
     /// Reads back each device a profile switch left unconfirmed, once no further switch is
-    /// queued for it.
+    /// queued for it and [`READ_BACK_SETTLE`] has passed since its last switch.
     fn start_read_backs(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
         let owed: Vec<DeviceId> = self
             .devices
             .iter()
             .filter(|d| d.is_unconfirmed && !d.is_loading)
             .map(DeviceSnapshot::id)
             .filter(|&id| !self.in_flight.contains_key(id))
+            .filter(|&id| {
+                self.switch_settled
+                    .get(id)
+                    .is_none_or(|&at| now.saturating_duration_since(at) >= READ_BACK_SETTLE)
+            })
             .filter(|&id| {
                 let next = self.queue.iter().find(|job| job.device == *id);
                 !next.is_some_and(|job| matches!(job.origin, JobOrigin::ProfileSwitch { .. }))
@@ -1521,6 +1536,9 @@ impl AgnoPeriphApp {
             }
         }
         self.renormalize_draft();
+        if matches!(origin, JobOrigin::ProfileSwitch { .. }) && has_written && !has_failed {
+            self.settle_before_read_back(device, cx);
+        }
         if let JobOrigin::ProfileSwitch {
             is_automatic: true, ..
         } = origin
@@ -1542,6 +1560,20 @@ impl AgnoPeriphApp {
         self.pump_queue(cx);
         cx.emit(TrayChanged);
         cx.notify();
+    }
+
+    /// Holds `device`'s read-back for [`READ_BACK_SETTLE`] from now, then lets it run.
+    fn settle_before_read_back(&mut self, device: &DeviceId, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.switch_settled.insert(device.clone(), now);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(READ_BACK_SETTLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.pump_queue(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn schedule_auto_reconnect(&mut self, keeps_work: bool, cx: &mut Context<Self>) {

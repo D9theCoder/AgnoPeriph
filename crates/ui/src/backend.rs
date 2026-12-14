@@ -1888,8 +1888,14 @@ impl LiveHidService {
     }
 
     /// Syncs the cached snapshot with the device's onboard settings and returns it with
-    /// whether it changed. `None` when there is nothing to read from.
-    fn sync_onboard_state(&self, device: &DeviceId) -> CoreResult<Option<(DeviceSnapshot, bool)>> {
+    /// whether it changed. `None` when there is nothing to read from. A `timed_as` name
+    /// records the read in the timing log under that operation.
+    fn sync_onboard_state(
+        &self,
+        device: &DeviceId,
+        timed_as: Option<&'static str>,
+    ) -> CoreResult<Option<(DeviceSnapshot, bool)>> {
+        let queued = Instant::now();
         let _bus = self.share_bus();
         let (slot, dry_run) = self.lookup(device)?;
         let mut guard = lock(&slot);
@@ -1908,6 +1914,11 @@ impl LiveHidService {
             target.peripheral = Some(fresh);
         }
 
+        let sink = Arc::clone(&target.sink);
+        let mut span = timed_as.map(|op| self.timed(op, &sink.frames, queued, dry_run));
+        if let Some(span) = span.as_mut() {
+            span.text("device", &target.snapshot.info.model_name);
+        }
         let peripheral = target
             .peripheral
             .as_deref_mut()
@@ -2365,13 +2376,14 @@ impl PeripheralService for LiveHidService {
 
     fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
         Ok(self
-            .sync_onboard_state(device)?
+            .sync_onboard_state(device, None)?
             .and_then(|(snapshot, has_changed)| has_changed.then_some(snapshot)))
     }
 
     fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
+        // Only a software profile switch asks for this, right before its writes.
         Ok(self
-            .sync_onboard_state(device)?
+            .sync_onboard_state(device, Some("switch_read"))?
             .map(|(snapshot, _)| snapshot))
     }
 }
