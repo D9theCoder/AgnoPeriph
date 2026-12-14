@@ -1,4 +1,5 @@
-//! Notice of foreground window changes, from a `WinEvent` hook.
+//! Notice of foreground window changes, from a `WinEvent` hook, and which process owns the
+//! foreground window.
 //!
 //! The hook is out of context: Windows queues each event to the thread that set it, which
 //! therefore runs a message loop and does nothing else. No code is injected into other
@@ -14,8 +15,9 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_USER,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_USER,
 };
 
 type OnChange = Box<dyn Fn() + Send>;
@@ -67,6 +69,65 @@ impl Drop for ForegroundHook {
             let _ = thread.join();
         }
     }
+}
+
+/// The window in the foreground when [`foreground_window`] was called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ForegroundWindow {
+    /// Id of the process that owns the window, as the process list names it.
+    pub process_id: u32,
+    /// Whether the window is the shell's window switcher (Alt+Tab or Task View), which
+    /// holds the foreground only while the user picks the next window.
+    pub is_window_switcher: bool,
+}
+
+/// Window classes of the shell's window switchers: Alt+Tab on Windows 11, on Windows 10, the
+/// classic one, and the window that briefly holds the foreground during a switch.
+const SWITCHER_CLASSES: [&str; 4] = [
+    "XamlExplorerHostIslandWindow",
+    "MultitaskingViewFrame",
+    "TaskSwitcherWnd",
+    "ForegroundStaging",
+];
+
+/// Room for any class in [`SWITCHER_CLASSES`]; a longer class name is cut and matches none.
+const CLASS_CAPACITY: usize = 64;
+
+/// The window in the foreground now and the process that owns it, without opening that
+/// process. `None` while no window has the foreground, as during some switches.
+pub fn foreground_window() -> Option<ForegroundWindow> {
+    // SAFETY: takes no pointers.
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_null() {
+        return None;
+    }
+    let mut process_id = 0u32;
+    // SAFETY: `process_id` is writable. A window that has closed since makes the call fail
+    // and leave the id at 0.
+    unsafe { GetWindowThreadProcessId(window, &raw mut process_id) };
+    if process_id == 0 {
+        return None;
+    }
+    let mut class = [0u16; CLASS_CAPACITY];
+    let capacity = i32::try_from(class.len()).ok()?;
+    // SAFETY: `class` is writable for `capacity` units. The result is the length copied,
+    // without the terminating NUL, or 0 on failure.
+    let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), capacity) };
+    let class = class
+        .get(..usize::try_from(length).unwrap_or(0))
+        .unwrap_or_default();
+    Some(ForegroundWindow {
+        process_id,
+        is_window_switcher: is_switcher_class(class),
+    })
+}
+
+/// Whether the UTF-16 window class `class` is one of [`SWITCHER_CLASSES`].
+fn is_switcher_class(class: &[u16]) -> bool {
+    SWITCHER_CLASSES
+        .iter()
+        .any(|name| name.encode_utf16().eq(class.iter().copied()))
 }
 
 /// The hook thread: sets the hook, pumps messages until `WM_QUIT`, then removes it.
@@ -143,6 +204,31 @@ mod tests {
         drop(hook);
 
         assert_eq!(Arc::strong_count(&callback_owner), 1);
+    }
+
+    #[test]
+    fn recognises_only_the_window_switcher_classes() {
+        let utf16 = |name: &str| name.encode_utf16().collect::<Vec<_>>();
+        for class in SWITCHER_CLASSES {
+            assert!(is_switcher_class(&utf16(class)), "{class}");
+        }
+        for class in [
+            "",
+            "Notepad",
+            "UnrealWindow",
+            "TaskSwitcherWn",
+            "taskswitcherwnd",
+        ] {
+            assert!(!is_switcher_class(&utf16(class)), "{class}");
+        }
+    }
+
+    #[test]
+    fn foreground_window_names_a_process_or_none() {
+        // A test runner may have no foreground window, but one it reports has an owner.
+        if let Some(window) = foreground_window() {
+            assert_ne!(window.process_id, 0);
+        }
     }
 
     #[test]
