@@ -554,7 +554,10 @@ impl<T: HidTransport> AtkRs7Device<T> {
     /// [`Self::set_write_window`] writes in flight. With a window of `1`, or in dry-run, this
     /// is one [`Self::exchange`] after another.
     ///
-    /// Replies are matched oldest first; unrelated input reports in between are skipped.
+    /// Replies are matched oldest first; unrelated input reports in between are skipped. In
+    /// flight, a reply must also name the request's key (`p[3..5]`, see [`same_key`]): a
+    /// repeat of an earlier key's reply is skipped, and one for a key still waiting fails the
+    /// batch, since the replies came out of order.
     fn exchange_writes(&mut self, payloads: &[[u8; RS7_PAYLOAD_LEN]]) -> CoreResult<()> {
         let window = self.write_window;
         if window <= 1 || payloads.len() <= 1 || self.transport.is_dry_run() {
@@ -577,12 +580,17 @@ impl<T: HidTransport> AtkRs7Device<T> {
             let Some(oldest) = waiting.pop_front() else {
                 return Ok(());
             };
-            self.read_reply(oldest)?;
+            self.read_reply(oldest, &waiting)?;
         }
     }
 
-    /// Waits for the reply to `request`, which has already been sent.
-    fn read_reply(&mut self, request: &[u8; RS7_PAYLOAD_LEN]) -> CoreResult<()> {
+    /// Waits for the reply to `request`, which has already been sent, with `later` sent after
+    /// it and still waiting.
+    fn read_reply(
+        &mut self,
+        request: &[u8; RS7_PAYLOAD_LEN],
+        later: &VecDeque<&[u8; RS7_PAYLOAD_LEN]>,
+    ) -> CoreResult<()> {
         let expected_cmd = request[0];
         let deadline = Instant::now() + READ_TIMEOUT;
         let mut rx = [0u8; RS7_TX_REPORT_LEN];
@@ -596,11 +604,22 @@ impl<T: HidTransport> AtkRs7Device<T> {
                 Err(TransportError::Timeout { .. }) => break,
                 Err(err) => return Err(err.into()),
             };
-            if let Some(decoded) = unwrap_rx(&rx[..n], expected_cmd)
-                && matches_expected_subcmd(request, &decoded)
-            {
+            let Some(decoded) = unwrap_rx(&rx[..n], expected_cmd) else {
+                continue;
+            };
+            if !matches_expected_subcmd(request, &decoded) {
+                continue;
+            }
+            if same_key(request, &decoded) {
                 return Ok(());
             }
+            if later.iter().any(|next| same_key(next, &decoded)) {
+                return Err(CoreError::Protocol(format!(
+                    "ATK RS7 replied for key ({}, {}) before key ({}, {})",
+                    decoded[3], decoded[4], request[3], request[4]
+                )));
+            }
+            // A repeat of a reply already matched.
         }
         Err(CoreError::NotConnected(format!(
             "timed out waiting for ATK RS7 reply to cmd 0x{expected_cmd:02X}"
@@ -703,6 +722,15 @@ const fn matches_expected_subcmd(
         }
         _ => true,
     }
+}
+
+/// Whether `reply` names the same matrix key as `request`, for the single-key actuation and
+/// Rapid Trigger writes that a write window keeps in flight. Other requests carry no key.
+const fn same_key(request: &[u8; RS7_PAYLOAD_LEN], reply: &[u8; RS7_PAYLOAD_LEN]) -> bool {
+    let is_key_write = request[0] == protocol::cmd::SET_KEYBOARD_VALUE
+        && request[1] == protocol::sub::CUSTOM_ID
+        && (request[2] == protocol::sub::ONE_TOG_TH || request[2] == protocol::sub::ONE_RT);
+    !is_key_write || (reply[3] == request[3] && reply[4] == request[4])
 }
 
 const fn build_he_caps(spec: &DuckBreadBoardSpec, extreme_mode: bool) -> HallEffectCapabilities {
@@ -2249,6 +2277,19 @@ mod tests {
         (dev, events)
     }
 
+    /// The reply to a single-key write of `sub` for `key`, which echoes its row and column.
+    fn key_ack(sub: u8, key: KeyIndex) -> Vec<u8> {
+        let mut ack = set_ack(sub);
+        let (row, col) = key_to_row_col(key).unwrap();
+        ack[3] = row;
+        ack[4] = col;
+        ack
+    }
+
+    fn key_acks(sub: u8, keys: &[KeyIndex]) -> Vec<Vec<u8>> {
+        keys.iter().map(|&key| key_ack(sub, key)).collect()
+    }
+
     fn keys(count: u16) -> Vec<KeyIndex> {
         // Keys 16.. sit on matrix row 1, so every one maps to a real switch.
         (16..16 + count).map(KeyIndex::new).collect()
@@ -2271,7 +2312,7 @@ mod tests {
         let (mut sequential, _) = ordered_rs7(vec![set_ack(protocol::sub::ONE_TOG_TH); 6]);
         sequential.set_keys_actuation(&keys(6), point).unwrap();
 
-        let mut acks = vec![set_ack(protocol::sub::ONE_TOG_TH); 6];
+        let mut acks = key_acks(protocol::sub::ONE_TOG_TH, &keys(6));
         // An unsolicited lighting report arriving mid-batch is skipped.
         let mut noise = vec![0u8; RS7_PAYLOAD_LEN];
         noise[0] = protocol::cmd::LIGHTING_GET_VALUE;
@@ -2301,7 +2342,7 @@ mod tests {
             TravelHundredthsMm::from_hundredths(10),
             TravelHundredthsMm::from_hundredths(10),
         );
-        let (mut dev, events) = ordered_rs7(vec![set_ack(protocol::sub::ONE_RT); 3]);
+        let (mut dev, events) = ordered_rs7(key_acks(protocol::sub::ONE_RT, &keys(3)));
         dev.set_write_window(8);
 
         dev.set_keys_rapid_trigger(&keys(3), config).unwrap();
@@ -2311,7 +2352,7 @@ mod tests {
 
     #[test]
     fn a_missing_reply_fails_a_pipelined_batch() {
-        let (mut dev, _) = ordered_rs7(vec![set_ack(protocol::sub::ONE_TOG_TH); 2]);
+        let (mut dev, _) = ordered_rs7(key_acks(protocol::sub::ONE_TOG_TH, &keys(2)));
         dev.set_write_window(4);
 
         let err = dev
@@ -2319,6 +2360,45 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, CoreError::NotConnected(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_repeated_reply_in_flight_is_skipped() {
+        let batch = keys(3);
+        let mut acks = key_acks(protocol::sub::ONE_TOG_TH, &batch);
+        acks.insert(1, key_ack(protocol::sub::ONE_TOG_TH, batch[0]));
+        let (mut dev, _) = ordered_rs7(acks);
+        dev.set_write_window(4);
+
+        dev.set_keys_actuation(&batch, TravelHundredthsMm::from_hundredths(40))
+            .unwrap();
+    }
+
+    #[test]
+    fn replies_out_of_order_fail_a_pipelined_batch() {
+        let batch = keys(3);
+        let mut acks = key_acks(protocol::sub::ONE_TOG_TH, &batch);
+        acks.swap(0, 1);
+        let (mut dev, _) = ordered_rs7(acks);
+        dev.set_write_window(4);
+
+        let err = dev
+            .set_keys_actuation(&batch, TravelHundredthsMm::from_hundredths(40))
+            .unwrap_err();
+
+        assert!(matches!(err, CoreError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_reply_for_another_key_never_confirms_a_pipelined_write() {
+        // Replies that name no key, as a keyboard that does not echo it would send.
+        let (mut dev, _) = ordered_rs7(vec![set_ack(protocol::sub::ONE_TOG_TH); 3]);
+        dev.set_write_window(4);
+
+        assert!(
+            dev.set_keys_actuation(&keys(3), TravelHundredthsMm::from_hundredths(40))
+                .is_err()
+        );
     }
 
     #[test]

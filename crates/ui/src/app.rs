@@ -1216,6 +1216,9 @@ impl AgnoPeriphApp {
         self.applied_targets.retain(|id, _| stayed.contains(id));
         self.auto_switch_retries
             .retain(|(id, _), _| stayed.contains(id));
+        // A device that left or was read afresh owes no read-back.
+        self.switch_settled
+            .retain(|id, _| stayed.contains(id.as_str()));
         match devices {
             Ok(devices) => {
                 let previous = self.selected.clone();
