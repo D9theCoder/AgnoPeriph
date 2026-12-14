@@ -10,8 +10,10 @@ pub mod ff01;
 pub mod mouse;
 pub mod protocol;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agnoperiph_core::{
@@ -54,6 +56,29 @@ use crate::protocol::{
 const READ_TIMEOUT: Duration = Duration::from_millis(800);
 /// Maximum unrelated/unsolicited input reports skipped while waiting for one ATK RS7 reply.
 pub const RS7_MAX_READ_ATTEMPTS: usize = 64;
+
+/// Largest accepted [`set_default_write_window`].
+pub const MAX_WRITE_WINDOW: usize = 16;
+
+/// How many per-key writes of one batch may wait for their replies at once. `1`, the
+/// default, sends each write only after the previous reply, as ATK HUB does.
+static WRITE_WINDOW: AtomicUsize = AtomicUsize::new(1);
+
+/// Lets per-key write batches (`set_keys_actuation`, `set_keys_rapid_trigger`) of DuckBread
+/// keyboards opened from now on keep up to `window` writes in flight, clamped to
+/// `1..=MAX_WRITE_WINDOW`.
+///
+/// Experimental and off (`1`) by default: the opcodes are the documented single-key ones,
+/// but ATK HUB waits for each reply, so sending ahead is not proven on the firmware. A
+/// missing reply still fails the batch, which the app then reads back.
+pub fn set_default_write_window(window: usize) {
+    WRITE_WINDOW.store(window.clamp(1, MAX_WRITE_WINDOW), Ordering::Relaxed);
+}
+
+/// The current [`set_default_write_window`] setting.
+pub fn default_write_window() -> usize {
+    WRITE_WINDOW.load(Ordering::Relaxed)
+}
 
 struct PairedSlotScan {
     socd_pairs: Vec<SocdPair>,
@@ -352,6 +377,9 @@ pub struct AtkRs7Device<T: HidTransport> {
     rgb_area: u8,
     /// Rotating 4-key chunk cursor for interleaved high-rate live travel polling.
     live_scan_chunk: u16,
+    /// Per-key writes of one batch that may wait for replies at once (see
+    /// [`set_default_write_window`]).
+    write_window: usize,
 }
 
 impl<T: HidTransport> fmt::Debug for AtkRs7Device<T> {
@@ -426,10 +454,17 @@ impl<T: HidTransport> AtkRs7Device<T> {
             reserved_rs_slots: Vec::new(),
             rgb_area: 0,
             live_scan_chunk: 0,
+            write_window: default_write_window(),
         };
 
         dev.discover_readonly()?;
         Ok(dev)
+    }
+
+    /// Sets how many per-key writes of one batch may wait for replies at once on this
+    /// keyboard, clamped to `1..=MAX_WRITE_WINDOW` (see [`set_default_write_window`]).
+    pub fn set_write_window(&mut self, window: usize) {
+        self.write_window = window.clamp(1, MAX_WRITE_WINDOW);
     }
 
     /// Returns the board specification for this DuckBread keyboard.
@@ -512,6 +547,82 @@ impl<T: HidTransport> AtkRs7Device<T> {
 
         Err(CoreError::Protocol(format!(
             "no matching ATK RS7 reply for cmd 0x{expected_cmd:02X}"
+        )))
+    }
+
+    /// Sends every write of `payloads` and waits for each reply, keeping up to
+    /// [`Self::set_write_window`] writes in flight. With a window of `1`, or in dry-run, this
+    /// is one [`Self::exchange`] after another.
+    ///
+    /// Replies are matched oldest first; unrelated input reports in between are skipped. In
+    /// flight, a reply must also name the request's key (`p[3..5]`, see [`same_key`]): a
+    /// repeat of an earlier key's reply is skipped, and one for a key still waiting fails the
+    /// batch, since the replies came out of order.
+    fn exchange_writes(&mut self, payloads: &[[u8; RS7_PAYLOAD_LEN]]) -> CoreResult<()> {
+        let window = self.write_window;
+        if window <= 1 || payloads.len() <= 1 || self.transport.is_dry_run() {
+            for &payload in payloads {
+                self.exchange(payload, true)?;
+            }
+            return Ok(());
+        }
+
+        let _ = self.transport.drain_input_reports();
+        let mut waiting: VecDeque<&[u8; RS7_PAYLOAD_LEN]> = VecDeque::with_capacity(window);
+        let mut next = payloads.iter();
+        loop {
+            while waiting.len() < window
+                && let Some(payload) = next.next()
+            {
+                self.transport.send_output_report(&wrap_tx(*payload))?;
+                waiting.push_back(payload);
+            }
+            let Some(oldest) = waiting.pop_front() else {
+                return Ok(());
+            };
+            self.read_reply(oldest, &waiting)?;
+        }
+    }
+
+    /// Waits for the reply to `request`, which has already been sent, with `later` sent after
+    /// it and still waiting.
+    fn read_reply(
+        &mut self,
+        request: &[u8; RS7_PAYLOAD_LEN],
+        later: &VecDeque<&[u8; RS7_PAYLOAD_LEN]>,
+    ) -> CoreResult<()> {
+        let expected_cmd = request[0];
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let mut rx = [0u8; RS7_TX_REPORT_LEN];
+        for _ in 0..RS7_MAX_READ_ATTEMPTS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let n = match self.transport.read_input_report(&mut rx, remaining) {
+                Ok(len) => len,
+                Err(TransportError::Timeout { .. }) => break,
+                Err(err) => return Err(err.into()),
+            };
+            let Some(decoded) = unwrap_rx(&rx[..n], expected_cmd) else {
+                continue;
+            };
+            if !matches_expected_subcmd(request, &decoded) {
+                continue;
+            }
+            if same_key(request, &decoded) {
+                return Ok(());
+            }
+            if later.iter().any(|next| same_key(next, &decoded)) {
+                return Err(CoreError::Protocol(format!(
+                    "ATK RS7 replied for key ({}, {}) before key ({}, {})",
+                    decoded[3], decoded[4], request[3], request[4]
+                )));
+            }
+            // A repeat of a reply already matched.
+        }
+        Err(CoreError::NotConnected(format!(
+            "timed out waiting for ATK RS7 reply to cmd 0x{expected_cmd:02X}"
         )))
     }
 
@@ -611,6 +722,15 @@ const fn matches_expected_subcmd(
         }
         _ => true,
     }
+}
+
+/// Whether `reply` names the same matrix key as `request`, for the single-key actuation and
+/// Rapid Trigger writes that a write window keeps in flight. Other requests carry no key.
+const fn same_key(request: &[u8; RS7_PAYLOAD_LEN], reply: &[u8; RS7_PAYLOAD_LEN]) -> bool {
+    let is_key_write = request[0] == protocol::cmd::SET_KEYBOARD_VALUE
+        && request[1] == protocol::sub::CUSTOM_ID
+        && (request[2] == protocol::sub::ONE_TOG_TH || request[2] == protocol::sub::ONE_RT);
+    !is_key_write || (reply[3] == request[3] && reply[4] == request[4])
 }
 
 const fn build_he_caps(spec: &DuckBreadBoardSpec, extreme_mode: bool) -> HallEffectCapabilities {
@@ -784,6 +904,21 @@ impl<T: HidTransport> HallEffectKeyboard for AtkRs7Device<T> {
         Ok(())
     }
 
+    fn set_keys_actuation(
+        &mut self,
+        keys: &[KeyIndex],
+        point: TravelHundredthsMm,
+    ) -> CoreResult<()> {
+        self.he_caps.validate_actuation(point)?;
+        let mut payloads = Vec::with_capacity(keys.len());
+        for &key in keys {
+            self.he_caps.validate_key(key)?;
+            let (row, col) = key_to_row_col(key)?;
+            payloads.push(req_single_actuation_set(row, col, point));
+        }
+        self.exchange_writes(&payloads)
+    }
+
     fn set_global_actuation(&mut self, point: TravelHundredthsMm) -> CoreResult<()> {
         self.he_caps.validate_actuation(point)?;
         let all = vec![point; usize::from(RS7_KEY_COUNT)];
@@ -813,6 +948,21 @@ impl<T: HidTransport> HallEffectKeyboard for AtkRs7Device<T> {
         let (row, col) = key_to_row_col(key)?;
         self.exchange(req_single_rt_set(row, col, &config), true)?;
         Ok(())
+    }
+
+    fn set_keys_rapid_trigger(
+        &mut self,
+        keys: &[KeyIndex],
+        config: RapidTriggerConfig,
+    ) -> CoreResult<()> {
+        self.he_caps.validate_rapid_trigger(&config)?;
+        let mut payloads = Vec::with_capacity(keys.len());
+        for &key in keys {
+            self.he_caps.validate_key(key)?;
+            let (row, col) = key_to_row_col(key)?;
+            payloads.push(req_single_rt_set(row, col, &config));
+        }
+        self.exchange_writes(&payloads)
     }
 
     fn set_dks_binding(&mut self, binding: DksBinding) -> CoreResult<()> {
@@ -2048,5 +2198,229 @@ mod tests {
             .map(|w| u16::from_be_bytes([w.bytes[6], w.bytes[7]]))
             .collect();
         assert_eq!(live_offsets, vec![48, 4, 0]);
+    }
+
+    /// Logs `W` for each report sent and `R` for each reply read, around a mock.
+    struct OrderedTransport {
+        inner: MockHidTransport,
+        events: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl HidTransport for OrderedTransport {
+        fn descriptor(&self) -> &HidDeviceDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn send_output_report(
+            &mut self,
+            report: &[u8],
+        ) -> agnoperiph_transport::TransportResult<usize> {
+            self.events.lock().unwrap().push('W');
+            self.inner.send_output_report(report)
+        }
+
+        fn read_input_report(
+            &mut self,
+            buf: &mut [u8],
+            timeout: Duration,
+        ) -> agnoperiph_transport::TransportResult<usize> {
+            self.events.lock().unwrap().push('R');
+            self.inner.read_input_report(buf, timeout)
+        }
+
+        fn drain_input_reports(&mut self) -> agnoperiph_transport::TransportResult<usize> {
+            self.inner.drain_input_reports()
+        }
+
+        fn send_feature_report(
+            &mut self,
+            report: &[u8],
+        ) -> agnoperiph_transport::TransportResult<()> {
+            self.inner.send_feature_report(report)
+        }
+
+        fn get_feature_report(
+            &mut self,
+            buf: &mut [u8],
+        ) -> agnoperiph_transport::TransportResult<usize> {
+            self.inner.get_feature_report(buf)
+        }
+    }
+
+    fn set_ack(sub: u8) -> Vec<u8> {
+        let mut ack = vec![0u8; RS7_PAYLOAD_LEN];
+        ack[0] = protocol::cmd::SET_KEYBOARD_VALUE;
+        ack[1] = protocol::sub::CUSTOM_ID;
+        ack[2] = sub;
+        ack
+    }
+
+    /// An RS7 whose open replies are consumed, with `acks` queued, logging its I/O order.
+    fn ordered_rs7(
+        acks: Vec<Vec<u8>>,
+    ) -> (
+        AtkRs7Device<OrderedTransport>,
+        Arc<std::sync::Mutex<String>>,
+    ) {
+        let mut mock = MockHidTransport::new(rs7_descriptor());
+        push_open_replies(&mut mock, false);
+        for ack in acks {
+            mock.push_input_response(ack);
+        }
+        let events = Arc::new(std::sync::Mutex::new(String::new()));
+        let transport = OrderedTransport {
+            inner: mock,
+            events: Arc::clone(&events),
+        };
+        let dev = AtkRs7Device::open(transport, false, None).unwrap();
+        events.lock().unwrap().clear();
+        (dev, events)
+    }
+
+    /// The reply to a single-key write of `sub` for `key`, which echoes its row and column.
+    fn key_ack(sub: u8, key: KeyIndex) -> Vec<u8> {
+        let mut ack = set_ack(sub);
+        let (row, col) = key_to_row_col(key).unwrap();
+        ack[3] = row;
+        ack[4] = col;
+        ack
+    }
+
+    fn key_acks(sub: u8, keys: &[KeyIndex]) -> Vec<Vec<u8>> {
+        keys.iter().map(|&key| key_ack(sub, key)).collect()
+    }
+
+    fn keys(count: u16) -> Vec<KeyIndex> {
+        // Keys 16.. sit on matrix row 1, so every one maps to a real switch.
+        (16..16 + count).map(KeyIndex::new).collect()
+    }
+
+    #[test]
+    fn key_batches_wait_for_each_reply_by_default() {
+        let acks = vec![set_ack(protocol::sub::ONE_TOG_TH); 3];
+        let (mut dev, events) = ordered_rs7(acks);
+
+        dev.set_keys_actuation(&keys(3), TravelHundredthsMm::from_hundredths(40))
+            .unwrap();
+
+        assert_eq!(*events.lock().unwrap(), "WRWRWR");
+    }
+
+    #[test]
+    fn a_write_window_keeps_writes_in_flight_and_sends_the_same_frames() {
+        let point = TravelHundredthsMm::from_hundredths(40);
+        let (mut sequential, _) = ordered_rs7(vec![set_ack(protocol::sub::ONE_TOG_TH); 6]);
+        sequential.set_keys_actuation(&keys(6), point).unwrap();
+
+        let mut acks = key_acks(protocol::sub::ONE_TOG_TH, &keys(6));
+        // An unsolicited lighting report arriving mid-batch is skipped.
+        let mut noise = vec![0u8; RS7_PAYLOAD_LEN];
+        noise[0] = protocol::cmd::LIGHTING_GET_VALUE;
+        acks.insert(2, noise);
+        let (mut pipelined, events) = ordered_rs7(acks);
+        pipelined.set_write_window(4);
+        pipelined.set_keys_actuation(&keys(6), point).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), "WWWWRWRWRRRRR");
+        let frames = |dev: &AtkRs7Device<OrderedTransport>| {
+            dev.transport()
+                .inner()
+                .inner
+                .recorded_writes()
+                .iter()
+                .map(|w| w.bytes.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(frames(&pipelined), frames(&sequential));
+    }
+
+    #[test]
+    fn a_write_window_batches_rapid_trigger_too() {
+        let config = RapidTriggerConfig::new(
+            true,
+            true,
+            TravelHundredthsMm::from_hundredths(10),
+            TravelHundredthsMm::from_hundredths(10),
+        );
+        let (mut dev, events) = ordered_rs7(key_acks(protocol::sub::ONE_RT, &keys(3)));
+        dev.set_write_window(8);
+
+        dev.set_keys_rapid_trigger(&keys(3), config).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), "WWWRRR");
+    }
+
+    #[test]
+    fn a_missing_reply_fails_a_pipelined_batch() {
+        let (mut dev, _) = ordered_rs7(key_acks(protocol::sub::ONE_TOG_TH, &keys(2)));
+        dev.set_write_window(4);
+
+        let err = dev
+            .set_keys_actuation(&keys(3), TravelHundredthsMm::from_hundredths(40))
+            .unwrap_err();
+
+        assert!(matches!(err, CoreError::NotConnected(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_repeated_reply_in_flight_is_skipped() {
+        let batch = keys(3);
+        let mut acks = key_acks(protocol::sub::ONE_TOG_TH, &batch);
+        acks.insert(1, key_ack(protocol::sub::ONE_TOG_TH, batch[0]));
+        let (mut dev, _) = ordered_rs7(acks);
+        dev.set_write_window(4);
+
+        dev.set_keys_actuation(&batch, TravelHundredthsMm::from_hundredths(40))
+            .unwrap();
+    }
+
+    #[test]
+    fn replies_out_of_order_fail_a_pipelined_batch() {
+        let batch = keys(3);
+        let mut acks = key_acks(protocol::sub::ONE_TOG_TH, &batch);
+        acks.swap(0, 1);
+        let (mut dev, _) = ordered_rs7(acks);
+        dev.set_write_window(4);
+
+        let err = dev
+            .set_keys_actuation(&batch, TravelHundredthsMm::from_hundredths(40))
+            .unwrap_err();
+
+        assert!(matches!(err, CoreError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_reply_for_another_key_never_confirms_a_pipelined_write() {
+        // Replies that name no key, as a keyboard that does not echo it would send.
+        let (mut dev, _) = ordered_rs7(vec![set_ack(protocol::sub::ONE_TOG_TH); 3]);
+        dev.set_write_window(4);
+
+        assert!(
+            dev.set_keys_actuation(&keys(3), TravelHundredthsMm::from_hundredths(40))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pipelined_batch_validates_every_key_before_sending() {
+        let (mut dev, events) = ordered_rs7(Vec::new());
+        dev.set_write_window(4);
+        let mut batch = keys(2);
+        batch.push(KeyIndex::new(RS7_KEY_COUNT));
+
+        assert!(
+            dev.set_keys_actuation(&batch, TravelHundredthsMm::from_hundredths(40))
+                .is_err()
+        );
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_write_window_is_clamped() {
+        let (mut dev, _) = ordered_rs7(Vec::new());
+        dev.set_write_window(0);
+        assert_eq!(dev.write_window, 1);
+        dev.set_write_window(1000);
+        assert_eq!(dev.write_window, MAX_WRITE_WINDOW);
     }
 }

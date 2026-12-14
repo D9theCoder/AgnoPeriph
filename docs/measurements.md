@@ -52,7 +52,8 @@ Each line is `ts_ms=<unix ms> op=<name> ms=<duration>` followed by `key=value` p
 | `reopen_device` | Closing and reopening a device, including the backoff sleeps. |
 | `game_switch` | From the check that detects a game starting or stopping until every automatic switch's writes have settled. |
 | `switch_write` | One device: from that detection until its last write for the switch returned. |
-| `read_back` | The full read after a profile switch, run once no further switch is queued for the device. |
+| `switch_read` | The short read of lighting and keyboard settings a keyboard's software profile switch does before its writes. Part of `switch_write`. |
+| `read_back` | The full read after a profile switch, run 3 s after the switch once no further switch is queued for the device. |
 
 | Key | Meaning |
 | --- | --- |
@@ -79,11 +80,28 @@ Notes:
 - Operation lines do not say whether the operation succeeded. Leave out any that the app
   reported an error for.
 - `game_switch` excludes the time before a process check notices the game. A check runs every
-  1.5 s, and 150 ms after the foreground window changes.
+  1.5 s, and 50 ms after the foreground window changes.
 - A profile switch's `apply` or `apply_batch` line, and so `game_switch` and `switch_write`,
   excludes the read-back, which logs as `read_back`. A switch that changes the polling rate or
   extreme mode, or that had to reopen the device, still reads back inside its own line.
 - Lines from before the read-back was split off are not comparable with these.
+- A software profile switch sends keys that get the same value as one change, so its
+  `apply_batch` line shows fewer `changes` than keys written. Its `tx` still counts every key.
+
+### Write window (ATK RS7, experimental)
+
+By default the RS7 driver waits for each per-key reply before the next write, as ATK HUB
+does. `AGNOPERIPH_WRITE_WINDOW=N`, with `N` from 2 to 16, lets it keep up to `N` per-key
+actuation and Rapid Trigger writes in flight during a switch. It sends the same reports in
+the same order and still checks every reply. Set it like `AGNOPERIPH_TIMING` and restart the
+app:
+
+```powershell
+[Environment]::SetEnvironmentVariable('AGNOPERIPH_WRITE_WINDOW', '4', 'User')
+```
+
+Compare the `apply_batch` and `switch_write` lines of the same switch with and without it.
+If a switch fails or a key ends on the wrong value, set it back to `$null`.
 - A device that switches later, because it was loading or had unsaved edits, counts that wait
   in `switch_write`. A device already on its preset logs no `switch_write` line.
 - Reports that a driver drains from the input queue before a request are not counted.

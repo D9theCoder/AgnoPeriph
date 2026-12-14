@@ -153,6 +153,26 @@ In `api-NHsRvjW6.js` (`Aa.getProfile()` / `Aa.setProfile()`), the DuckBread RS7 
 | **Macro Buffer Chunk** (`$s.create`) | `[0x0F, off_hi, off_lo, sz, data[0..sz]]` | Writes `sz<=28` bytes of QMK/Vial macro stream (`[0x01, 0x02, kc]` down, `[0x01, 0x03, kc]` up, `[0x01, 0x01, kc]` tap, `[0x01, 0x04, (lo+1).min(255), (hi+1).min(255)]` delay, `0x00` macro separator) |
 | **Calibration Start / Finish** (`Qt.start` / `Qt.finish`) | `[0x03, 0x96, 0x18]` / `[0x03, 0x96, 0x19]` | Enters or exits interactive magnetic sensor calibration mode |
 
+### Write pacing
+
+ATK HUB sends each write and waits for its echoed reply before the next one. A software
+profile switch therefore costs one round trip per changed key for actuation and one for Rapid
+Trigger. As an opt-in experiment (`AGNOPERIPH_WRITE_WINDOW`, off by default), the driver
+keeps up to that many single-key actuation or Rapid Trigger writes in flight and then reads
+their replies in order. It uses no command beyond the table above. Nothing confirms the
+keyboard accepts this pacing.
+
+How replies are matched:
+
+- **One write at a time (default):** a reply counts when it echoes `p[0]` and, for `0x96`
+  commands, `p[2]`. It does not need to name the key, as only one write is waiting.
+- **In flight:** the reply must also echo the request's `row, col` in `p[3..5]`, as the
+  single-key read reply does (its value starts at `p[5]`, see the worked example). Nothing
+  in ATK HUB confirms that write replies echo the key, so this is an assumption. A repeat of
+  a reply already matched is skipped. A reply for a key whose write is still waiting means
+  the replies came out of order, and the batch fails. A keyboard that does not echo the key
+  makes every in-flight batch time out, so the switch fails and the window has to stay off.
+
 ---
 
 ## 5. Evidence (Verbatim Recovered JS Snippets from `ATK HUB v3.2.33`)

@@ -4,6 +4,9 @@
 //! `--minimized` to start in the notification area without opening the window.
 //! `--timing-log`, or the environment variable `AGNOPERIPH_TIMING=1`, records operation
 //! timings in `%APPDATA%\AgnoPeriph\timing.log`.
+//! The environment variable `AGNOPERIPH_WRITE_WINDOW=N` (2 to 16) lets an ATK RS7 keep up
+//! to `N` per-key writes in flight during a profile switch instead of waiting for each reply.
+//! It is experimental and off by default.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -51,6 +54,12 @@ fn main() {
     // The variable covers starts that take no extra arguments, such as sign-in auto start.
     let wants_timing = args.iter().any(|arg| arg == "--timing-log")
         || std::env::var("AGNOPERIPH_TIMING").is_ok_and(|value| value == "1");
+    if let Some(window) = std::env::var("AGNOPERIPH_WRITE_WINDOW")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        agnoperiph_driver_atk::set_default_write_window(window);
+    }
     let timing = config_path
         .as_deref()
         .filter(|_| wants_timing)

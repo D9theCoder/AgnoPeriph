@@ -7,7 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
-use agnoperiph_core::{CoreError, DeviceId, ExportedProfile, KeyIndex, ProfileSlot};
+use agnoperiph_core::{
+    CoreError, DeviceId, ExportedProfile, KeyIndex, ProfileSlot, RapidTriggerConfig,
+    TravelHundredthsMm,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -93,22 +96,35 @@ pub(crate) fn preset_changes_for(
         }
 
         // 3. Per-key actuation and Rapid Trigger diffs (single-key writes, no flash erase).
+        //    Keys that get the same value form one batch, which a driver may send without
+        //    waiting for each reply.
         if !preset.key_configs.is_empty() {
+            let mut actuation: Vec<(TravelHundredthsMm, Vec<KeyIndex>)> = Vec::new();
+            let mut rapid_trigger: Vec<(RapidTriggerConfig, Vec<KeyIndex>)> = Vec::new();
             for target_key in &preset.key_configs {
                 let current_key = cur.keys.iter().find(|k| k.key == target_key.key);
                 if current_key.is_none_or(|k| k.actuation != target_key.actuation) {
-                    changes.push(SettingChange::Actuation {
-                        target: ActuationTarget::Key(target_key.key),
-                        point: target_key.actuation,
-                    });
+                    group_key(&mut actuation, target_key.actuation, target_key.key);
                 }
                 if current_key.is_none_or(|k| k.rapid_trigger != target_key.rapid_trigger) {
-                    changes.push(SettingChange::RapidTrigger {
-                        key: target_key.key,
-                        config: target_key.rapid_trigger,
-                    });
+                    group_key(&mut rapid_trigger, target_key.rapid_trigger, target_key.key);
                 }
             }
+            changes.extend(actuation.into_iter().map(|(point, keys)| match keys[..] {
+                [key] => SettingChange::Actuation {
+                    target: ActuationTarget::Key(key),
+                    point,
+                },
+                _ => SettingChange::ActuationMany { keys, point },
+            }));
+            changes.extend(
+                rapid_trigger
+                    .into_iter()
+                    .map(|(config, keys)| match keys[..] {
+                        [key] => SettingChange::RapidTrigger { key, config },
+                        _ => SettingChange::RapidTriggerMany { keys, config },
+                    }),
+            );
         } else if let Some(point) = preset.global_actuation {
             // Backward compatibility for older config.json files that only stored global_actuation.
             let diff_keys: Vec<KeyIndex> = cur
@@ -181,6 +197,14 @@ pub(crate) fn preset_changes_for(
     }
 
     changes
+}
+
+/// Adds `key` to the group of keys that get `value`, starting one if needed.
+fn group_key<V: PartialEq>(groups: &mut Vec<(V, Vec<KeyIndex>)>, value: V, key: KeyIndex) {
+    match groups.iter_mut().find(|(v, _)| *v == value) {
+        Some((_, keys)) => keys.push(key),
+        None => groups.push((value, vec![key])),
+    }
 }
 
 /// Captures the device's complete current state into a software preset.
@@ -859,4 +883,68 @@ fn render_import_dialog(
         });
 
     dialog.title(title).w(px(480.)).child(body).footer(footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use agnoperiph_core::{KeyIndex, RapidTriggerConfig, TravelHundredthsMm};
+
+    use super::{capture_preset, preset_changes_for};
+    use crate::backend::{
+        ActuationTarget, DeviceSnapshot, MOCK_KEYBOARD_ID, MockPeripheralService,
+        PeripheralService, SettingChange,
+    };
+
+    const KEY_Q: u16 = 2 * 16 + 1;
+    const KEY_E: u16 = 2 * 16 + 3;
+    const KEY_R: u16 = 2 * 16 + 4;
+
+    fn mock_keyboard() -> DeviceSnapshot {
+        MockPeripheralService::new()
+            .refresh()
+            .unwrap()
+            .into_iter()
+            .find(|device| device.id().as_str() == MOCK_KEYBOARD_ID)
+            .unwrap()
+    }
+
+    fn travel(hundredths: u16) -> TravelHundredthsMm {
+        TravelHundredthsMm::from_hundredths(hundredths)
+    }
+
+    #[test]
+    fn keys_that_share_a_value_are_written_as_one_batch() {
+        let current = mock_keyboard();
+        let rapid = RapidTriggerConfig::new(true, false, travel(10), travel(10));
+        let mut preset = capture_preset(&current);
+        for key_config in &mut preset.key_configs {
+            let key = key_config.key;
+            if key == KeyIndex::new(KEY_Q) || key == KeyIndex::new(KEY_E) {
+                key_config.actuation = travel(200);
+                key_config.rapid_trigger = rapid;
+            } else if key == KeyIndex::new(KEY_R) {
+                key_config.actuation = travel(150);
+            }
+        }
+
+        let changes = preset_changes_for(&preset, &current);
+
+        assert_eq!(
+            changes,
+            vec![
+                SettingChange::ActuationMany {
+                    keys: vec![KeyIndex::new(KEY_Q), KeyIndex::new(KEY_E)],
+                    point: travel(200),
+                },
+                SettingChange::Actuation {
+                    target: ActuationTarget::Key(KeyIndex::new(KEY_R)),
+                    point: travel(150),
+                },
+                SettingChange::RapidTriggerMany {
+                    keys: vec![KeyIndex::new(KEY_Q), KeyIndex::new(KEY_E)],
+                    config: rapid,
+                },
+            ]
+        );
+    }
 }
