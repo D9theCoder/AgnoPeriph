@@ -451,11 +451,14 @@ impl AgnoPeriphApp {
     }
 
     /// Saves the device's current live state into its currently active software preset slot.
+    ///
+    /// Saves nothing while a failed switch may have left the keyboard between two presets.
     pub(crate) fn snapshot_active_software_preset(&mut self, device: &DeviceId) {
         let Some(snapshot) = self.device(device) else {
             return;
         };
-        if snapshot.profiles.is_some()
+        if self.config.is_switch_unconfirmed(device)
+            || snapshot.profiles.is_some()
             || !snapshot.has_preset_data()
             || !snapshot.capabilities.has_hall_effect()
             || snapshot
@@ -653,6 +656,8 @@ pub(crate) fn render(
                 "preset",
             )
         };
+    // After a failed switch the active preset can be picked again, to rewrite the keyboard.
+    let can_repick = hardware.is_none() && app.config().is_switch_unconfirmed(&id);
     let mut segments = segmented(cx).id(SharedString::from(format!("{prefix}-slots")));
     for (slot, enabled) in slots {
         let label = app.config().preset_name(&id, ProfileSlot::new(slot));
@@ -665,7 +670,7 @@ pub(crate) fn render(
         )
         .disabled(busy || !enabled)
         .on_click(cx.listener(move |this, _, window, cx| {
-            if enabled && slot != active {
+            if enabled && (slot != active || can_repick) {
                 this.request_profile_switch(&device, slot, window, cx);
             }
         }));
