@@ -59,7 +59,7 @@ pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 pub const FOREGROUND_DEBOUNCE: Duration = Duration::from_millis(50);
 /// With focus-based switching, how long another window has to stay in front before a game
 /// that is still running gives up its presets, so a quick look elsewhere switches nothing.
-pub const FOCUS_LEAVE_DELAY: Duration = Duration::from_secs(1);
+pub const FOCUS_LEAVE_DELAY: Duration = Duration::from_millis(250);
 /// How often wired peripherals are checked for direct onboard edits (e.g. `Fn + RGB`, Win Lock).
 pub const HARDWARE_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// How long a device's full read after a profile switch waits for the device to be left
