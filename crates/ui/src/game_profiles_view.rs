@@ -160,6 +160,17 @@ impl AgnoPeriphApp {
         cx.notify();
     }
 
+    /// Turns the experimental focus-based switching on or off. The next process check, at
+    /// most [`crate::app::PROCESS_POLL_INTERVAL`] away, picks the presets again.
+    pub fn set_focus_switch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.focus_switch_enabled == enabled {
+            return;
+        }
+        self.config.focus_switch_enabled = enabled;
+        self.save_config();
+        cx.notify();
+    }
+
     pub fn set_notify_on_game_switch(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.config.notify_on_game_switch == enabled {
             return;
@@ -253,7 +264,13 @@ impl AgnoPeriphApp {
             .map(|d| d.info.model_name.as_str())
             .collect();
         let detected = game.map_or_else(
-            || "No configured game is running.".to_owned(),
+            || {
+                if self.config.focus_switch_enabled {
+                    "No configured game is in front.".to_owned()
+                } else {
+                    "No configured game is running.".to_owned()
+                }
+            },
             |g| format!("Detected {}.", g.name),
         );
         match waiting.as_slice() {

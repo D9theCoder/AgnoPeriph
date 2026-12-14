@@ -36,7 +36,7 @@ use crate::design::{Accent, DISPLAY_FONT, dp};
 use crate::device_watch::DeviceWatch;
 use crate::dirty_bar::ParkedDraft;
 use crate::draft::{ChangeId, DeviceDraft, DraftHistory};
-use crate::game_profiles::{ActiveProcessWatcher, AppConfig, ConfigLoadError, DetectedGame};
+use crate::game_profiles::{ActiveProcessWatcher, AppConfig, ConfigLoadError, DetectedGame, Focus};
 use crate::key_tester::{KeyTesterView, TesterUi};
 use crate::smooth_scroll::{ScrollIds, SmoothScroll};
 use crate::system::{DetachedSystem, SystemIntegration};
@@ -2069,8 +2069,11 @@ impl AgnoPeriphApp {
                 let exes = watcher
                     .as_ref()
                     .map_or(&none, ActiveProcessWatcher::running_exes);
+                let focus = watcher
+                    .as_ref()
+                    .map_or(Focus::Unknown, ActiveProcessWatcher::focus);
                 if this
-                    .update(cx, |this, cx| this.handle_running_exes(exes, cx))
+                    .update(cx, |this, cx| this.handle_processes(exes, focus, cx))
                     .is_err()
                 {
                     break;
@@ -2200,13 +2203,26 @@ impl AgnoPeriphApp {
         }
     }
 
-    /// Matches running executables against Game Profiles and queues profile switches.
-    ///
-    /// The process watcher calls this every [`PROCESS_POLL_INTERVAL`]; tests call it directly.
+    /// Matches running executables against Game Profiles and queues profile switches,
+    /// with nothing known about the foreground window.
     pub fn handle_running_exes(&mut self, running: &HashSet<String>, cx: &mut Context<Self>) {
+        self.handle_processes(running, Focus::Unknown, cx);
+    }
+
+    /// Picks the Game Profile for the running executables and the foreground window (see
+    /// [`AppConfig::match_active_game`]) and queues profile switches.
+    ///
+    /// The process watcher calls this every [`PROCESS_POLL_INTERVAL`] and after foreground
+    /// changes; tests call it directly.
+    pub fn handle_processes(
+        &mut self,
+        running: &HashSet<String>,
+        focus: Focus<'_>,
+        cx: &mut Context<Self>,
+    ) {
         let matched = self
             .config
-            .match_running_game(running)
+            .match_active_game(running, focus, self.active_game.as_deref())
             .map(|p| p.id.clone());
         let previous_game = self.active_game.clone();
         let mut changed = false;

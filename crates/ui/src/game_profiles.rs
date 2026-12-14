@@ -12,6 +12,7 @@ use agnoperiph_core::{
     DeviceId, DksBinding, KeyHallEffectConfig, KeyboardConfigSnapshot, ModTapBinding, ProfileSlot,
     RapidSwitchPair, RgbZoneState, SocdPair, ToggleKeyBinding, TravelHundredthsMm,
 };
+use agnoperiph_winsys::foreground::foreground_window;
 use agnoperiph_winsys::processes::ProcessNames;
 use gpui_kit::component::ThemeMode;
 use serde::{Deserialize, Serialize};
@@ -203,6 +204,9 @@ impl Default for DeviceSoftwareProfiles {
 #[non_exhaustive]
 pub struct AppConfig {
     pub auto_switch_enabled: bool,
+    /// Experimental: a game's presets apply only while its window is in the foreground.
+    /// Another window in front applies its own Game Profile, or else the desktop presets.
+    pub focus_switch_enabled: bool,
     /// Show a Windows toast notification when opening or closing a game switches presets.
     pub notify_on_game_switch: bool,
     /// Custom user-assigned names for any device's profile slots: `device_id -> slot -> label`.
@@ -308,6 +312,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             auto_switch_enabled: true,
+            focus_switch_enabled: false,
             notify_on_game_switch: true,
             preset_names: BTreeMap::new(),
             software_profiles: BTreeMap::new(),
@@ -501,6 +506,48 @@ impl AppConfig {
             .iter()
             .find(|profile| profile.enabled && running_exes.contains(&profile.normalized_exe()))
     }
+
+    /// The Game Profile whose presets apply now, or `None` for the desktop presets.
+    ///
+    /// Normally that is the first enabled game that is running. With
+    /// [`Self::focus_switch_enabled`] it is the game in the foreground instead, so switching
+    /// to another window applies that window's game, or the desktop presets. While the
+    /// foreground is [`Focus::Unknown`], the `current` game stays as long as it runs.
+    pub fn match_active_game<'a>(
+        &'a self,
+        running_exes: &HashSet<String>,
+        focus: Focus<'_>,
+        current: Option<&str>,
+    ) -> Option<&'a GameProfile> {
+        if !self.focus_switch_enabled {
+            return self.match_running_game(running_exes);
+        }
+        if !self.auto_switch_enabled {
+            return None;
+        }
+        match focus {
+            Focus::App(exe) => self
+                .game_profiles
+                .iter()
+                .find(|profile| profile.enabled && profile.normalized_exe() == exe),
+            Focus::Unknown => current
+                .and_then(|id| self.game_profile(id))
+                .filter(|profile| {
+                    profile.enabled && running_exes.contains(&profile.normalized_exe())
+                }),
+        }
+    }
+}
+
+/// What was in the foreground at the last process check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus<'a> {
+    /// No window had the foreground, the shell's window switcher (Alt+Tab) had it, or its
+    /// process was not in the list. Nothing is known, so the active game stays.
+    #[default]
+    Unknown,
+    /// The lowercased executable file name of the process that owns the foreground window.
+    App(&'a str),
 }
 
 /// Normalizes an executable path or filename to a lowercased `.exe` filename.
@@ -521,6 +568,9 @@ pub struct ActiveProcessWatcher {
     /// The set from the poll before, whose strings the next one takes over.
     previous: HashSet<String>,
     lowercased: String,
+    /// Executable of the foreground window's process, valid while `has_foreground` is set.
+    foreground: String,
+    has_foreground: bool,
 }
 
 impl ActiveProcessWatcher {
@@ -528,19 +578,32 @@ impl ActiveProcessWatcher {
         Self::default()
     }
 
-    /// Reads the running processes again. A failed read leaves no executables.
+    /// Reads the running processes and the foreground window again. A failed read leaves
+    /// no executables and an unknown foreground.
     pub fn refresh(&mut self) {
         std::mem::swap(&mut self.exes, &mut self.previous);
+        // The switcher only holds the foreground while the user picks the next window.
+        let foreground_id = foreground_window()
+            .filter(|window| !window.is_window_switcher)
+            .map(|window| window.process_id);
         let Self {
             processes,
             exes,
             previous,
             lowercased,
+            foreground,
+            has_foreground,
         } = self;
-        let read = processes.for_each(|name| {
+        *has_foreground = false;
+        let read = processes.for_each_with_id(|id, name| {
             lowercased.clear();
             lowercased.push_str(name);
             lowercased.make_ascii_lowercase();
+            if Some(id) == foreground_id {
+                foreground.clear();
+                foreground.push_str(lowercased);
+                *has_foreground = true;
+            }
             if !exes.contains(lowercased.as_str()) {
                 let exe = previous.take(lowercased.as_str());
                 exes.insert(exe.unwrap_or_else(|| lowercased.clone()));
@@ -549,6 +612,16 @@ impl ActiveProcessWatcher {
         previous.clear();
         if read.is_err() {
             exes.clear();
+            *has_foreground = false;
+        }
+    }
+
+    /// The foreground window's executable as the last [`Self::refresh`] saw it.
+    pub fn focus(&self) -> Focus<'_> {
+        if self.has_foreground {
+            Focus::App(&self.foreground)
+        } else {
+            Focus::Unknown
         }
     }
 
@@ -1399,6 +1472,118 @@ mod tests {
         // The string moves between the two sets instead of being allocated again.
         watcher.refresh();
         assert_eq!(watcher.running_exes().get(&name).unwrap().as_ptr(), first);
+    }
+
+    fn focus_config() -> AppConfig {
+        let mut config = AppConfig {
+            focus_switch_enabled: true,
+            ..AppConfig::default()
+        };
+        config.upsert_game_profile(GameProfile::new("cs2", "Counter-Strike 2", "cs2.exe", ""));
+        config.upsert_game_profile(GameProfile::new(
+            "valorant",
+            "VALORANT",
+            "VALORANT-Win64-Shipping.exe",
+            "",
+        ));
+        config
+    }
+
+    fn running(exes: &[&str]) -> HashSet<String> {
+        exes.iter().map(|exe| (*exe).to_owned()).collect()
+    }
+
+    fn active<'a>(
+        config: &'a AppConfig,
+        exes: &HashSet<String>,
+        focus: Focus<'_>,
+        current: Option<&str>,
+    ) -> Option<&'a str> {
+        config
+            .match_active_game(exes, focus, current)
+            .map(|profile| profile.id.as_str())
+    }
+
+    #[test]
+    fn without_focus_switching_the_running_game_stays_active_in_the_background() {
+        let mut config = focus_config();
+        config.focus_switch_enabled = false;
+        let exes = running(&["explorer.exe", "cs2.exe"]);
+
+        assert_eq!(
+            active(&config, &exes, Focus::App("explorer.exe"), None),
+            Some("cs2")
+        );
+        assert_eq!(active(&config, &exes, Focus::Unknown, None), Some("cs2"));
+    }
+
+    #[test]
+    fn focus_switching_follows_the_foreground_window() {
+        let config = focus_config();
+        let exes = running(&["explorer.exe", "cs2.exe", "valorant-win64-shipping.exe"]);
+
+        // The game in front applies, even while another configured game runs behind it.
+        assert_eq!(
+            active(&config, &exes, Focus::App("cs2.exe"), None),
+            Some("cs2")
+        );
+        assert_eq!(
+            active(
+                &config,
+                &exes,
+                Focus::App("valorant-win64-shipping.exe"),
+                Some("cs2")
+            ),
+            Some("valorant")
+        );
+        // Alt-tabbing to a window without a Game Profile restores the desktop presets.
+        assert_eq!(
+            active(&config, &exes, Focus::App("explorer.exe"), Some("cs2")),
+            None
+        );
+        assert_eq!(
+            active(&config, &exes, Focus::App("agnoperiph.exe"), Some("cs2")),
+            None
+        );
+    }
+
+    #[test]
+    fn focus_switching_keeps_the_game_while_the_foreground_is_unknown() {
+        let config = focus_config();
+        let exes = running(&["cs2.exe"]);
+
+        assert_eq!(
+            active(&config, &exes, Focus::Unknown, Some("cs2")),
+            Some("cs2")
+        );
+        // Nothing was active, so nothing becomes active.
+        assert_eq!(active(&config, &exes, Focus::Unknown, None), None);
+        // A game that has exited does not stay, whatever the foreground.
+        assert_eq!(
+            active(&config, &running(&[]), Focus::Unknown, Some("cs2")),
+            None
+        );
+    }
+
+    #[test]
+    fn focus_switching_skips_disabled_games_and_respects_the_master_switch() {
+        let mut config = focus_config();
+        config.game_profile_mut("cs2").unwrap().enabled = false;
+        let exes = running(&["cs2.exe"]);
+        assert_eq!(active(&config, &exes, Focus::App("cs2.exe"), None), None);
+        assert_eq!(active(&config, &exes, Focus::Unknown, Some("cs2")), None);
+
+        let mut config = focus_config();
+        config.auto_switch_enabled = false;
+        assert_eq!(active(&config, &exes, Focus::App("cs2.exe"), None), None);
+    }
+
+    #[test]
+    fn focus_switching_is_off_in_older_configs() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"auto_switch_enabled": true, "game_profiles": []}"#).unwrap();
+        assert!(!config.focus_switch_enabled);
+        assert!(!AppConfig::default().focus_switch_enabled);
     }
 
     #[test]

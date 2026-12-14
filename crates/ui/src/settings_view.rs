@@ -25,6 +25,7 @@ pub(crate) fn render(
         .gap(dp(14.))
         .child(page_title("Settings"))
         .child(app_panel(app, cx))
+        .child(experimental_panel(app, cx))
         .child(appearance_panel(app, cx))
         .child(updates_panel(app, cx))
 }
@@ -71,6 +72,28 @@ fn app_panel(app: &AgnoPeriphApp, cx: &mut Context<AgnoPeriphApp>) -> impl IntoE
             Some("Notifies below 20% and again below 5% while a wireless device runs on battery.".into()),
             low_battery,
             false,
+            cx,
+        ))
+}
+
+fn experimental_panel(
+    app: &AgnoPeriphApp,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> impl IntoElement + use<> {
+    let focus_switch = MarkedSwitch::new("pref-focus-switch")
+        .accessibility_label("Switch presets with the window in front")
+        .checked(app.config().focus_switch_enabled)
+        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+            this.set_focus_switch(*checked, cx);
+        }));
+
+    panel("settings-experimental", cx)
+        .child(panel_head("Experimental"))
+        .child(setting_row(
+            "Switch presets with the window in front",
+            Some("A game's presets apply only while its window is in front. Alt-tabbing to another window applies that app's Game profile, or Desktop / Default.".into()),
+            focus_switch,
+            true,
             cx,
         ))
 }
