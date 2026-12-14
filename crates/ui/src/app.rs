@@ -1587,7 +1587,9 @@ impl AgnoPeriphApp {
                 ..
             } => {
                 if *is_software {
-                    self.config.ensure_software_profiles(device).active_slot = *slot;
+                    let profiles = self.config.ensure_software_profiles(device);
+                    profiles.active_slot = *slot;
+                    profiles.is_unconfirmed = false;
                     self.save_config();
                 }
                 if *is_automatic {
@@ -1631,6 +1633,19 @@ impl AgnoPeriphApp {
                     .iter()
                     .any(|w| crate::backend::is_disconnect_message(&w.message))
             });
+        // Some of the target preset may have reached the keyboard, so it is in neither preset.
+        let is_mixed = matches!(
+            origin,
+            JobOrigin::ProfileSwitch {
+                is_software: true,
+                ..
+            }
+        ) && (step > 0 || !failure.rejected_before_send)
+            && !self.dry_run;
+        if is_mixed {
+            self.config.ensure_software_profiles(device).is_unconfirmed = true;
+            self.save_config();
+        }
         if let Some(snapshot) = failure.refreshed_snapshot {
             self.store_snapshot(*snapshot);
         }
@@ -1675,6 +1690,13 @@ impl AgnoPeriphApp {
                 "{}. Some frames may have already reached the device. Refresh to verify its current state.{step_note}",
                 failure.error
             )
+        };
+        let message = if is_mixed {
+            format!(
+                "{message} No preset is updated from the keyboard until it switches again; pick a preset to rewrite it."
+            )
+        } else {
+            message
         };
         let title = match origin {
             JobOrigin::ProfileSwitch {
@@ -2288,7 +2310,9 @@ impl AgnoPeriphApp {
         {
             return false;
         }
-        if self.current_slot(device) == Some(slot) {
+        // After a failed switch the keyboard may hold another preset's values whatever the
+        // slot says, so it is rewritten.
+        if self.current_slot(device) == Some(slot) && !self.config.is_switch_unconfirmed(device) {
             self.applied_targets.insert(key.to_owned(), slot);
             return false;
         }

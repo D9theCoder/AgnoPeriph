@@ -180,6 +180,11 @@ impl SoftwareProfileSlot {
 pub struct DeviceSoftwareProfiles {
     pub active_slot: u8,
     pub slots: Vec<SoftwareProfileSlot>,
+    /// A switch failed after some of its writes may have reached the keyboard, so the
+    /// keyboard may hold parts of two presets. Until a switch completes, nothing is saved
+    /// from the keyboard into a preset, and switching rewrites it even to `active_slot`.
+    #[serde(default)]
+    pub is_unconfirmed: bool,
 }
 
 impl Default for DeviceSoftwareProfiles {
@@ -192,6 +197,7 @@ impl Default for DeviceSoftwareProfiles {
                 SoftwareProfileSlot::new(2, "Typing"),
                 SoftwareProfileSlot::new(3, "Custom"),
             ],
+            is_unconfirmed: false,
         }
     }
 }
@@ -492,6 +498,14 @@ impl AppConfig {
         if let Some(profile) = self.game_profiles.iter_mut().find(|p| p.id == id) {
             profile.name = trimmed;
         }
+    }
+
+    /// Whether a failed switch may have left `device`'s keyboard between two presets, see
+    /// [`DeviceSoftwareProfiles::is_unconfirmed`].
+    pub fn is_switch_unconfirmed(&self, device: &DeviceId) -> bool {
+        self.software_profiles
+            .get(device.as_str())
+            .is_some_and(|profiles| profiles.is_unconfirmed)
     }
 
     /// Finds the first enabled game profile whose executable is present in `running_exes`.

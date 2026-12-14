@@ -4863,3 +4863,192 @@ fn focus_switching_follows_the_window_in_front(cx: &mut TestAppContext) {
     check(cx, Focus::App("explorer.exe"));
     assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
 }
+
+/// Fails the write of E's actuation while `armed` is set, after the writes before it went
+/// through, like a keyboard that stops answering partway through a preset switch.
+struct StallsOnKeyE {
+    inner: MockPeripheralService,
+    armed: Arc<Mutex<bool>>,
+}
+
+impl PeripheralService for StallsOnKeyE {
+    fn is_dry_run(&self) -> bool {
+        self.inner.is_dry_run()
+    }
+
+    fn set_dry_run(&self, dry_run: bool) {
+        self.inner.set_dry_run(dry_run);
+    }
+
+    fn refresh(&self) -> CoreResult<Vec<DeviceSnapshot>> {
+        self.inner.refresh()
+    }
+
+    fn apply(
+        &self,
+        device: &DeviceId,
+        change: SettingChange,
+    ) -> Result<DeviceSnapshot, ApplyError> {
+        let is_key_e = matches!(
+            change,
+            SettingChange::Actuation {
+                target: agnoperiph::backend::ActuationTarget::Key(key),
+                ..
+            } if key == KeyIndex::new(KEY_E)
+        );
+        if is_key_e && *self.armed.lock().unwrap() {
+            let current = self
+                .inner
+                .refresh()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.id() == device));
+            return Err(ApplyError::failed_after_send(
+                CoreError::Protocol("no matching ATK RS7 reply for cmd 0x03".to_owned()),
+                current,
+            ));
+        }
+        self.inner.apply(device, change)
+    }
+
+    fn packet_log(&self) -> Vec<PacketTraceEntry> {
+        self.inner.packet_log()
+    }
+
+    fn clear_packet_log(&self) {
+        self.inner.clear_packet_log();
+    }
+}
+
+/// Opens the app with CS2 on keyboard preset 1, which sets Q and E to 2.00 mm and has no
+/// Rapid Switch pair, and the desktop on preset 0. Returns the switch that stalls on E.
+fn open_with_stalling_game_preset(
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<AgnoPeriphApp>, Arc<Mutex<bool>>) {
+    use agnoperiph::game_profiles::{AppConfig, GameProfile, SavedKeyboardPreset};
+    use agnoperiph_core::{KeyHallEffectConfig, RapidTriggerConfig};
+
+    let armed = Arc::new(Mutex::new(false));
+    let service = StallsOnKeyE {
+        inner: MockPeripheralService::new(),
+        armed: armed.clone(),
+    };
+    service.set_dry_run(false);
+    let mut config = AppConfig::default();
+    let mut game_preset = SavedKeyboardPreset::default();
+    game_preset.has_hall_effect = true;
+    game_preset.key_configs = [KEY_Q, KEY_E]
+        .map(|key| {
+            KeyHallEffectConfig::new(
+                KeyIndex::new(key),
+                travel(200),
+                RapidTriggerConfig::disabled(),
+            )
+        })
+        .to_vec();
+    let profiles = config.ensure_software_profiles(&keyboard());
+    profiles
+        .slots
+        .iter_mut()
+        .find(|s| s.slot == 1)
+        .unwrap()
+        .saved = game_preset;
+    let mut game = GameProfile::new("cs2", "CS2", "cs2.exe", r"C:\Games\cs2.exe");
+    game.device_targets
+        .insert(keyboard().as_str().to_owned(), 1);
+    config.upsert_game_profile(game);
+    config
+        .default_targets
+        .insert(keyboard().as_str().to_owned(), 0);
+    let (handle, app) = open_app_with(cx, service, AppOptions::default().with_config(config));
+    (handle, app, armed)
+}
+
+fn saved_desktop_preset(
+    cx: &mut TestAppContext,
+    app: &Entity<AgnoPeriphApp>,
+) -> agnoperiph::game_profiles::SavedKeyboardPreset {
+    cx.update(|cx| {
+        app.read(cx).config().software_profiles[keyboard().as_str()]
+            .slots
+            .iter()
+            .find(|s| s.slot == 0)
+            .unwrap()
+            .saved
+            .clone()
+    })
+}
+
+fn rapid_switch_pairs(
+    cx: &mut TestAppContext,
+    app: &Entity<AgnoPeriphApp>,
+) -> Vec<RapidSwitchPair> {
+    keyboard_snapshot(cx, app)
+        .hall_effect
+        .unwrap()
+        .snapshot
+        .rapid_switch_pairs
+}
+
+fn saved_actuation(preset: &agnoperiph::game_profiles::SavedKeyboardPreset, key: u16) -> u16 {
+    preset
+        .key_configs
+        .iter()
+        .find(|k| k.key == KeyIndex::new(key))
+        .unwrap()
+        .actuation
+        .as_hundredths()
+}
+
+#[gpui_kit::test]
+fn retry_after_a_failed_switch_keeps_the_desktop_preset(cx: &mut TestAppContext) {
+    let (handle, app, armed) = open_with_stalling_game_preset(cx);
+    assert_eq!(key_actuation(cx, &app, KEY_Q), 120);
+    let desktop_pairs = rapid_switch_pairs(cx, &app);
+    assert_ne!(desktop_pairs, Vec::<RapidSwitchPair>::new());
+
+    // The game starts and the switch stops at E, after the pair was cleared and Q written.
+    *armed.lock().unwrap() = true;
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(0));
+    assert_eq!(key_actuation(cx, &app, KEY_Q), 200);
+    assert_eq!(rapid_switch_pairs(cx, &app), Vec::<RapidSwitchPair>::new());
+
+    // The automatic retry completes the switch without saving that mix as Desktop.
+    *armed.lock().unwrap() = false;
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(1));
+    let desktop = saved_desktop_preset(cx, &app);
+    assert_eq!(saved_actuation(&desktop, KEY_Q), 120);
+    assert_eq!(desktop.rapid_switch_pairs, desktop_pairs);
+
+    // Closing the game brings Desktop back whole.
+    app.update(cx, |app, cx| app.handle_running_exes(&HashSet::new(), cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(0));
+    assert_eq!(key_actuation(cx, &app, KEY_Q), 120);
+    assert_eq!(rapid_switch_pairs(cx, &app), desktop_pairs);
+}
+
+#[gpui_kit::test]
+fn going_back_after_a_failed_switch_rewrites_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, app, armed) = open_with_stalling_game_preset(cx);
+    let desktop_pairs = rapid_switch_pairs(cx, &app);
+
+    *armed.lock().unwrap() = true;
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    assert_eq!(key_actuation(cx, &app, KEY_Q), 200);
+
+    // Desktop is still the slot on record, but the keyboard holds part of the game preset.
+    *armed.lock().unwrap() = false;
+    app.update(cx, |app, cx| app.handle_running_exes(&HashSet::new(), cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &keyboard()), Some(0));
+    assert_eq!(key_actuation(cx, &app, KEY_Q), 120);
+    assert_eq!(rapid_switch_pairs(cx, &app), desktop_pairs);
+    assert!(cx.update(|cx| !app.read(cx).config().is_switch_unconfirmed(&keyboard())));
+}
