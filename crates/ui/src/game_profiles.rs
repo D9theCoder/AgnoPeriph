@@ -540,10 +540,12 @@ impl AppConfig {
             return None;
         }
         match focus {
-            Focus::App(exe) => self
-                .game_profiles
-                .iter()
-                .find(|profile| profile.enabled && profile.normalized_exe() == exe),
+            // The window's own process first, then the processes that started it.
+            Focus::App(lineage) => lineage.iter().find_map(|exe| {
+                self.game_profiles
+                    .iter()
+                    .find(|profile| profile.enabled && profile.normalized_exe() == *exe)
+            }),
             Focus::Unknown => current
                 .and_then(|id| self.game_profile(id))
                 .filter(|profile| {
@@ -556,13 +558,21 @@ impl AppConfig {
 /// What was in the foreground at the last process check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Focus<'a> {
-    /// No window had the foreground, the shell's window switcher (Alt+Tab) had it, or its
-    /// process was not in the list. Nothing is known, so the active game stays.
+    /// No window had the foreground, the shell's window switcher (Alt+Tab) or AgnoPeriph's
+    /// own window had it, or its process was not in the list. The active game stays.
     #[default]
     Unknown,
-    /// The lowercased executable file name of the process that owns the foreground window.
-    App(&'a str),
+    /// Lowercased executable file names: the process that owns the foreground window, then
+    /// the process that started it, and so on up (see [`MAX_FOCUS_LINEAGE`]). A game whose
+    /// window belongs to a process its configured executable started, as with a launcher
+    /// stub, still counts as in front.
+    App(&'a [String]),
 }
+
+/// How many processes [`Focus::App`] names, the window's own included. Enough for a game
+/// started through a launcher stub by a store client, short enough that a reused process id
+/// rarely leads it astray.
+pub const MAX_FOCUS_LINEAGE: usize = 5;
 
 /// Normalizes an executable path or filename to a lowercased `.exe` filename.
 pub fn normalize_exe_name(input: &str) -> String {
@@ -582,9 +592,14 @@ pub struct ActiveProcessWatcher {
     /// The set from the poll before, whose strings the next one takes over.
     previous: HashSet<String>,
     lowercased: String,
-    /// Executable of the foreground window's process, valid while `has_foreground` is set.
-    foreground: String,
-    has_foreground: bool,
+    /// Every process from the last read as `(id, parent id, lowercased name)`; only the
+    /// first `table_len` entries are current, so their strings are reused.
+    table: Vec<(u32, u32, String)>,
+    table_len: usize,
+    /// The foreground window's process and its ancestors, see [`Focus::App`]; only the
+    /// first `lineage_len` are current. Empty while the foreground is unknown.
+    lineage: Vec<String>,
+    lineage_len: usize,
 }
 
 impl ActiveProcessWatcher {
@@ -596,27 +611,31 @@ impl ActiveProcessWatcher {
     /// no executables and an unknown foreground.
     pub fn refresh(&mut self) {
         std::mem::swap(&mut self.exes, &mut self.previous);
-        // The switcher only holds the foreground while the user picks the next window.
+        let own_id = std::process::id();
+        // The switcher only holds the foreground while the user picks the next window, and
+        // AgnoPeriph's own window keeps the preset that is being tuned in it.
         let foreground_id = foreground_window()
-            .filter(|window| !window.is_window_switcher)
+            .filter(|window| !window.is_window_switcher && window.process_id != own_id)
             .map(|window| window.process_id);
         let Self {
             processes,
             exes,
             previous,
             lowercased,
-            foreground,
-            has_foreground,
+            table,
+            table_len,
+            lineage,
+            lineage_len,
         } = self;
-        *has_foreground = false;
-        let read = processes.for_each_with_id(|id, name| {
+        *table_len = 0;
+        *lineage_len = 0;
+        let read = processes.for_each_with_ids(|id, parent, name| {
             lowercased.clear();
             lowercased.push_str(name);
             lowercased.make_ascii_lowercase();
-            if Some(id) == foreground_id {
-                foreground.clear();
-                foreground.push_str(lowercased);
-                *has_foreground = true;
+            if foreground_id.is_some() {
+                overwrite(table, *table_len, (id, parent, lowercased.as_str()));
+                *table_len += 1;
             }
             if !exes.contains(lowercased.as_str()) {
                 let exe = previous.take(lowercased.as_str());
@@ -626,22 +645,62 @@ impl ActiveProcessWatcher {
         previous.clear();
         if read.is_err() {
             exes.clear();
-            *has_foreground = false;
+            return;
+        }
+        if let Some(id) = foreground_id {
+            *lineage_len = write_lineage(&table[..*table_len], id, lineage);
         }
     }
 
-    /// The foreground window's executable as the last [`Self::refresh`] saw it.
+    /// The foreground window's process and its ancestors as the last [`Self::refresh`]
+    /// saw them.
     pub fn focus(&self) -> Focus<'_> {
-        if self.has_foreground {
-            Focus::App(&self.foreground)
-        } else {
+        if self.lineage_len == 0 {
             Focus::Unknown
+        } else {
+            Focus::App(&self.lineage[..self.lineage_len])
         }
     }
 
     /// Lowercased executable filenames seen by the last [`Self::refresh`].
     pub fn running_exes(&self) -> &HashSet<String> {
         &self.exes
+    }
+}
+
+/// Writes the names of process `id` and of the processes that started it, nearest first,
+/// over the start of `lineage`, and returns how many it wrote: at most
+/// [`MAX_FOCUS_LINEAGE`], stopping at a process that is not in `processes`.
+fn write_lineage(processes: &[(u32, u32, String)], id: u32, lineage: &mut Vec<String>) -> usize {
+    let mut len = 0;
+    let mut next = Some(id);
+    while let Some(id) = next
+        && len < MAX_FOCUS_LINEAGE
+        && let Some((_, parent, name)) = processes.iter().find(|entry| entry.0 == id)
+    {
+        if lineage.len() == len {
+            lineage.push(String::new());
+        }
+        lineage[len].clone_from(name);
+        len += 1;
+        next = (*parent != 0 && *parent != id).then_some(*parent);
+    }
+    len
+}
+
+/// Writes `(id, parent, name)` over `table[index]`, reusing its string, or appends it.
+fn overwrite(
+    table: &mut Vec<(u32, u32, String)>,
+    index: usize,
+    (id, parent, name): (u32, u32, &str),
+) {
+    if let Some(entry) = table.get_mut(index) {
+        entry.0 = id;
+        entry.1 = parent;
+        entry.2.clear();
+        entry.2.push_str(name);
+    } else {
+        table.push((id, parent, name.to_owned()));
     }
 }
 
@@ -1507,6 +1566,10 @@ mod tests {
         exes.iter().map(|exe| (*exe).to_owned()).collect()
     }
 
+    fn names(exes: &[&str]) -> Vec<String> {
+        exes.iter().map(|exe| (*exe).to_owned()).collect()
+    }
+
     fn active<'a>(
         config: &'a AppConfig,
         exes: &HashSet<String>,
@@ -1525,7 +1588,7 @@ mod tests {
         let exes = running(&["explorer.exe", "cs2.exe"]);
 
         assert_eq!(
-            active(&config, &exes, Focus::App("explorer.exe"), None),
+            active(&config, &exes, Focus::App(&names(&["explorer.exe"])), None),
             Some("cs2")
         );
         assert_eq!(active(&config, &exes, Focus::Unknown, None), Some("cs2"));
@@ -1538,27 +1601,93 @@ mod tests {
 
         // The game in front applies, even while another configured game runs behind it.
         assert_eq!(
-            active(&config, &exes, Focus::App("cs2.exe"), None),
+            active(&config, &exes, Focus::App(&names(&["cs2.exe"])), None),
             Some("cs2")
         );
         assert_eq!(
             active(
                 &config,
                 &exes,
-                Focus::App("valorant-win64-shipping.exe"),
+                Focus::App(&names(&["valorant-win64-shipping.exe"])),
                 Some("cs2")
             ),
             Some("valorant")
         );
         // Alt-tabbing to a window without a Game Profile restores the desktop presets.
         assert_eq!(
-            active(&config, &exes, Focus::App("explorer.exe"), Some("cs2")),
+            active(
+                &config,
+                &exes,
+                Focus::App(&names(&["explorer.exe"])),
+                Some("cs2")
+            ),
             None
         );
         assert_eq!(
-            active(&config, &exes, Focus::App("agnoperiph.exe"), Some("cs2")),
+            active(
+                &config,
+                &exes,
+                Focus::App(&names(&["agnoperiph.exe"])),
+                Some("cs2")
+            ),
             None
         );
+    }
+
+    #[test]
+    fn focus_switching_counts_a_window_started_by_a_configured_game() {
+        let config = focus_config();
+        let exes = running(&["steam.exe", "cs2.exe", "cs2-render.exe"]);
+
+        // A launcher stub configured as the game started the process that owns the window.
+        let lineage = names(&["cs2-render.exe", "cs2.exe", "steam.exe", "explorer.exe"]);
+        assert_eq!(
+            active(&config, &exes, Focus::App(&lineage), None),
+            Some("cs2")
+        );
+        // The nearest configured process wins over one further up.
+        let lineage = names(&["valorant-win64-shipping.exe", "cs2.exe"]);
+        assert_eq!(
+            active(&config, &exes, Focus::App(&lineage), Some("cs2")),
+            Some("valorant")
+        );
+    }
+
+    #[test]
+    fn the_lineage_follows_parents_and_stops_at_a_gap_a_loop_or_its_limit() {
+        let table: Vec<(u32, u32, String)> = [
+            (4, 0, "system"),
+            (100, 4, "explorer.exe"),
+            (200, 100, "steam.exe"),
+            (300, 200, "game.exe"),
+            (310, 300, "game-win64-shipping.exe"),
+            (400, 999, "orphan.exe"),
+            (500, 501, "a.exe"),
+            (501, 500, "b.exe"),
+        ]
+        .into_iter()
+        .map(|(id, parent, name)| (id, parent, name.to_owned()))
+        .collect();
+        let mut lineage = vec!["stale".to_owned(); 8];
+
+        let len = write_lineage(&table, 310, &mut lineage);
+        assert_eq!(
+            lineage[..len],
+            names(&[
+                "game-win64-shipping.exe",
+                "game.exe",
+                "steam.exe",
+                "explorer.exe",
+                "system"
+            ])
+        );
+        // A parent that has exited ends it.
+        let len = write_lineage(&table, 400, &mut lineage);
+        assert_eq!(lineage[..len], names(&["orphan.exe"]));
+        // Reused ids can form a loop, which the limit ends.
+        assert_eq!(write_lineage(&table, 500, &mut lineage), MAX_FOCUS_LINEAGE);
+        // A process that is not listed has no lineage.
+        assert_eq!(write_lineage(&table, 42, &mut Vec::new()), 0);
     }
 
     #[test]
@@ -1584,12 +1713,18 @@ mod tests {
         let mut config = focus_config();
         config.game_profile_mut("cs2").unwrap().enabled = false;
         let exes = running(&["cs2.exe"]);
-        assert_eq!(active(&config, &exes, Focus::App("cs2.exe"), None), None);
+        assert_eq!(
+            active(&config, &exes, Focus::App(&names(&["cs2.exe"])), None),
+            None
+        );
         assert_eq!(active(&config, &exes, Focus::Unknown, Some("cs2")), None);
 
         let mut config = focus_config();
         config.auto_switch_enabled = false;
-        assert_eq!(active(&config, &exes, Focus::App("cs2.exe"), None), None);
+        assert_eq!(
+            active(&config, &exes, Focus::App(&names(&["cs2.exe"])), None),
+            None
+        );
     }
 
     #[test]

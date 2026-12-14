@@ -56,6 +56,9 @@ pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 /// How long a foreground change waits before the process check it asks for, so that a burst
 /// such as alt-tabbing through windows is checked once.
 pub const FOREGROUND_DEBOUNCE: Duration = Duration::from_millis(150);
+/// With focus-based switching, how long another window has to stay in front before a game
+/// that is still running gives up its presets, so a quick look elsewhere switches nothing.
+pub const FOCUS_LEAVE_DELAY: Duration = Duration::from_secs(1);
 /// How often wired peripherals are checked for direct onboard edits (e.g. `Fn + RGB`, Win Lock).
 pub const HARDWARE_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// The wait before asking again for a full read that couldn't run yet.
@@ -168,6 +171,15 @@ enum WatchSignal {
 pub(crate) struct PendingSwitchNotice {
     game_name: Option<String>,
     applied: Vec<(String, String)>,
+}
+
+/// A change away from a running game that waits for [`FOCUS_LEAVE_DELAY`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FocusLeave {
+    /// The game to change to, or `None` for the desktop presets.
+    target: Option<String>,
+    /// When another window was first seen in front, on the executor's clock.
+    since: Instant,
 }
 
 /// Times one game change, from detection until every automatic switch has settled.
@@ -469,6 +481,8 @@ pub struct AgnoPeriphApp {
     /// Coalesced Windows notification waiting for all queued switches of one game change to settle.
     pub(crate) pending_switch_notice: Option<PendingSwitchNotice>,
     pub(crate) auto_switch_note: Option<SharedString>,
+    /// With focus-based switching, the change away from the active game waiting to happen.
+    focus_leave: Option<FocusLeave>,
     timing: TimingLog,
     switch_timing: Option<SwitchTiming>,
     /// When the last game change was detected.
@@ -575,6 +589,7 @@ impl AgnoPeriphApp {
             pending_targets: BTreeSet::new(),
             pending_switch_notice: None,
             auto_switch_note: None,
+            focus_leave: None,
             timing: options.timing,
             switch_timing: None,
             game_detected: None,
@@ -2246,6 +2261,69 @@ impl AgnoPeriphApp {
             .config
             .match_active_game(running, focus, self.active_game.as_deref())
             .map(|p| p.id.clone());
+        let matched = self.hold_focus_leave(running, matched, cx);
+        self.set_active_game(matched, cx);
+    }
+
+    /// With focus-based switching, keeps a game that is still running active until another
+    /// window has been in front for [`FOCUS_LEAVE_DELAY`], and checks again then. Returns
+    /// the game to make active now.
+    fn hold_focus_leave(
+        &mut self,
+        running: &HashSet<String>,
+        matched: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let is_running = |id: &str| {
+            self.config
+                .game_profile(id)
+                .is_some_and(|p| p.enabled && running.contains(&p.normalized_exe()))
+        };
+        let is_leaving = self.config.focus_switch_enabled
+            && self.config.auto_switch_enabled
+            && matched != self.active_game
+            && self.active_game.as_deref().is_some_and(is_running);
+        if !is_leaving {
+            self.focus_leave = None;
+            return matched;
+        }
+        let now = cx.background_executor().now();
+        let leave = match self.focus_leave.take() {
+            Some(leave) if leave.target == matched => leave,
+            _ => {
+                let leave = FocusLeave {
+                    target: matched.clone(),
+                    since: now,
+                };
+                Self::schedule_focus_leave(leave.clone(), cx);
+                leave
+            }
+        };
+        if now.saturating_duration_since(leave.since) >= FOCUS_LEAVE_DELAY {
+            return matched;
+        }
+        self.focus_leave = Some(leave);
+        self.active_game.clone()
+    }
+
+    /// Makes `leave` happen after [`FOCUS_LEAVE_DELAY`], unless another check has replaced
+    /// or dropped it by then.
+    fn schedule_focus_leave(leave: FocusLeave, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FOCUS_LEAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.focus_leave.as_ref() == Some(&leave) {
+                    this.focus_leave = None;
+                    this.set_active_game(leave.target, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Makes `matched` the active game, or the desktop for `None`, and queues the switches
+    /// that the devices need for it.
+    fn set_active_game(&mut self, matched: Option<String>, cx: &mut Context<Self>) {
         let previous_game = self.active_game.clone();
         let mut changed = false;
         if matched != previous_game {
@@ -2253,8 +2331,10 @@ impl AgnoPeriphApp {
             self.applied_targets.clear();
             self.auto_switch_retries.clear();
             self.auto_switch_note = None;
+            // Focus-based switching changes presets at every alt-tab, too often to announce.
             self.pending_switch_notice = if self.config.auto_switch_enabled
                 && self.config.notify_on_game_switch
+                && !self.config.focus_switch_enabled
                 && (self.active_game.is_some() || previous_game.is_some())
             {
                 let game_name = self

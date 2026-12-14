@@ -11,14 +11,15 @@ use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_USER,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_USER,
 };
+use windows_sys::core::BOOL;
 
 type OnChange = Box<dyn Fn() + Send>;
 
@@ -75,7 +76,8 @@ impl Drop for ForegroundHook {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ForegroundWindow {
-    /// Id of the process that owns the window, as the process list names it.
+    /// Id of the process that owns the window, as the process list names it. For a Store
+    /// (UWP) app, whose frame `ApplicationFrameHost.exe` owns, it is the app's own process.
     pub process_id: u32,
     /// Whether the window is the shell's window switcher (Alt+Tab or Task View), which
     /// holds the foreground only while the user picks the next window.
@@ -90,6 +92,10 @@ const SWITCHER_CLASSES: [&str; 4] = [
     "TaskSwitcherWnd",
     "ForegroundStaging",
 ];
+
+/// Class of the frame that `ApplicationFrameHost.exe` draws around a Store (UWP) app. The
+/// app's own process owns a window inside it.
+const APP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 
 /// Room for any class in [`SWITCHER_CLASSES`]; a longer class name is cut and matches none.
 const CLASS_CAPACITY: usize = 64;
@@ -117,17 +123,56 @@ pub fn foreground_window() -> Option<ForegroundWindow> {
     let class = class
         .get(..usize::try_from(length).unwrap_or(0))
         .unwrap_or_default();
+    let process_id = if is_class(class, APP_FRAME_CLASS) {
+        // While the app is starting or suspended, the frame holds no window of it.
+        hosted_app_process(window, process_id).unwrap_or(process_id)
+    } else {
+        process_id
+    };
     Some(ForegroundWindow {
         process_id,
         is_window_switcher: is_switcher_class(class),
     })
 }
 
+/// The process of a window inside `frame` that `host_id` does not own: the Store app that
+/// `ApplicationFrameHost.exe` shows in that frame.
+fn hosted_app_process(frame: HWND, host_id: u32) -> Option<u32> {
+    struct Search {
+        host_id: u32,
+        found: u32,
+    }
+
+    /// Stops at the first child window that another process owns.
+    unsafe extern "system" fn visit(child: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: `state` is the address of the `Search` that `hosted_app_process` lends to
+        // `EnumChildWindows`, which calls this only before it returns.
+        let search = unsafe { &mut *(state as *mut Search) };
+        let mut process_id = 0u32;
+        // SAFETY: `process_id` is writable; a closed window leaves it at 0.
+        unsafe { GetWindowThreadProcessId(child, &raw mut process_id) };
+        if process_id != 0 && process_id != search.host_id {
+            search.found = process_id;
+            return 0;
+        }
+        1
+    }
+
+    let mut search = Search { host_id, found: 0 };
+    // SAFETY: `visit` matches `WNDENUMPROC` and reads `search` only during this call. The
+    // result only says whether the walk ended early, which `found` already tells.
+    unsafe { EnumChildWindows(frame, Some(visit), (&raw mut search) as LPARAM) };
+    (search.found != 0).then_some(search.found)
+}
+
+/// Whether the UTF-16 window class `class` is `name`.
+fn is_class(class: &[u16], name: &str) -> bool {
+    name.encode_utf16().eq(class.iter().copied())
+}
+
 /// Whether the UTF-16 window class `class` is one of [`SWITCHER_CLASSES`].
 fn is_switcher_class(class: &[u16]) -> bool {
-    SWITCHER_CLASSES
-        .iter()
-        .any(|name| name.encode_utf16().eq(class.iter().copied()))
+    SWITCHER_CLASSES.iter().any(|name| is_class(class, name))
 }
 
 /// The hook thread: sets the hook, pumps messages until `WM_QUIT`, then removes it.
@@ -220,6 +265,15 @@ mod tests {
             "taskswitcherwnd",
         ] {
             assert!(!is_switcher_class(&utf16(class)), "{class}");
+        }
+    }
+
+    #[test]
+    fn recognises_the_store_app_frame_class() {
+        let utf16 = |name: &str| name.encode_utf16().collect::<Vec<_>>();
+        assert!(is_class(&utf16("ApplicationFrameWindow"), APP_FRAME_CLASS));
+        for class in ["", "ApplicationFrameWindo", "Windows.UI.Core.CoreWindow"] {
+            assert!(!is_class(&utf16(class), APP_FRAME_CLASS), "{class}");
         }
     }
 

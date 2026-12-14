@@ -4801,6 +4801,7 @@ fn a_foreground_change_checks_for_games_once_per_burst_before_the_poll(cx: &mut 
 
 #[gpui_kit::test]
 fn focus_switching_follows_the_window_in_front(cx: &mut TestAppContext) {
+    use agnoperiph::app::FOCUS_LEAVE_DELAY;
     use agnoperiph::game_profiles::{AppConfig, Focus, GameProfile};
 
     let mut config = AppConfig::default();
@@ -4820,7 +4821,10 @@ fn focus_switching_follows_the_window_in_front(cx: &mut TestAppContext) {
     config
         .default_targets
         .insert(mouse().as_str().to_owned(), 0);
-    let options = AppOptions::default().with_config(config);
+    let system = Arc::new(RecordingSystem::new());
+    let options = AppOptions::default()
+        .with_config(config)
+        .with_system(system.clone());
     let (handle, app) = open_app_with(cx, MockPeripheralService::new(), options);
 
     // The setting is off by default and lives on the Settings page.
@@ -4829,38 +4833,71 @@ fn focus_switching_follows_the_window_in_front(cx: &mut TestAppContext) {
     click(cx, handle, "pref-focus-switch");
     assert!(cx.update(|cx| app.read(cx).config().focus_switch_enabled));
 
-    let running = HashSet::from([
+    let both = HashSet::from([
         "explorer.exe".to_owned(),
         "cs2.exe".to_owned(),
         "valorant-win64-shipping.exe".to_owned(),
     ]);
-    let check = |cx: &mut TestAppContext, focus: Focus<'static>| {
-        app.update(cx, |app, cx| app.handle_processes(&running, focus, cx));
+    // `front` is the window's process and the ones that started it; empty for unknown.
+    let show = |cx: &mut TestAppContext, running: &HashSet<String>, front: &[&str]| {
+        let lineage: Vec<String> = front.iter().map(|exe| (*exe).to_owned()).collect();
+        let focus = if lineage.is_empty() {
+            Focus::Unknown
+        } else {
+            Focus::App(&lineage)
+        };
+        app.update(cx, |app, cx| app.handle_processes(running, focus, cx));
+        settle(cx, handle);
+    };
+    let wait = |cx: &mut TestAppContext, delay: Duration| {
+        cx.executor().advance_clock(delay);
         settle(cx, handle);
     };
 
-    check(cx, Focus::App("cs2.exe"));
+    show(cx, &both, &["cs2.exe"]);
     assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
-    // Alt-tabbing to a window without a Game Profile restores Desktop / Default.
-    check(cx, Focus::App("explorer.exe"));
+    // Alt-tabbing away keeps the game's presets for a moment, then restores Desktop / Default.
+    show(cx, &both, &["explorer.exe"]);
+    assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
+    wait(cx, FOCUS_LEAVE_DELAY / 2);
+    assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
+    wait(cx, FOCUS_LEAVE_DELAY);
     assert_eq!(active_slot(cx, &app, &mouse()), Some(0));
     assert_eq!(
         cx.update(|cx| app.read(cx).active_game_name().map(str::to_owned)),
         None
     );
-    // Another configured game in front applies its own presets.
-    check(cx, Focus::App("valorant-win64-shipping.exe"));
+    // A game coming to the front applies at once.
+    show(cx, &both, &["valorant-win64-shipping.exe"]);
     assert_eq!(active_slot(cx, &app, &mouse()), Some(2));
-    // The window switcher, or no foreground window, keeps what is active.
-    check(cx, Focus::Unknown);
+    // A quick look at another game switches nothing.
+    show(cx, &both, &["cs2.exe"]);
+    wait(cx, FOCUS_LEAVE_DELAY / 2);
+    show(cx, &both, &["valorant-win64-shipping.exe"]);
+    wait(cx, FOCUS_LEAVE_DELAY);
     assert_eq!(active_slot(cx, &app, &mouse()), Some(2));
-    check(cx, Focus::App("cs2.exe"));
+    // The window switcher, no foreground window or AgnoPeriph's own keeps what is active.
+    show(cx, &both, &[]);
+    wait(cx, FOCUS_LEAVE_DELAY);
+    assert_eq!(active_slot(cx, &app, &mouse()), Some(2));
+    // A window that a configured game's process started counts as that game.
+    show(cx, &both, &["cs2-render.exe", "cs2.exe", "steam.exe"]);
+    wait(cx, FOCUS_LEAVE_DELAY);
     assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
+    // A game that exits gives up its presets without the wait.
+    let without_cs2 = HashSet::from([
+        "explorer.exe".to_owned(),
+        "valorant-win64-shipping.exe".to_owned(),
+    ]);
+    show(cx, &without_cs2, &["explorer.exe"]);
+    assert_eq!(active_slot(cx, &app, &mouse()), Some(0));
+    // None of these switches is announced.
+    assert_eq!(system.take(), Vec::<(String, String)>::new());
 
     // Turned off again, any running game applies, whatever is in front.
     click(cx, handle, "pref-focus-switch");
     assert!(!cx.update(|cx| app.read(cx).config().focus_switch_enabled));
-    check(cx, Focus::App("explorer.exe"));
+    show(cx, &both, &["explorer.exe"]);
     assert_eq!(active_slot(cx, &app, &mouse()), Some(1));
 }
 

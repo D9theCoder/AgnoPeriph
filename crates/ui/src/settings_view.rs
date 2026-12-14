@@ -91,7 +91,7 @@ fn experimental_panel(
         .child(panel_head("Experimental"))
         .child(setting_row(
             "Switch presets with the window in front",
-            Some("A game's presets apply only while its window is in front. Alt-tabbing to another window applies that app's Game profile, or Desktop / Default.".into()),
+            Some("A game's presets apply only while its window is in front. A second after you switch to another window, that app's Game profile applies, or Desktop / Default. AgnoPeriph's own window keeps the current preset, and these switches send no notifications.".into()),
             focus_switch,
             true,
             cx,

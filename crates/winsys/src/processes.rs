@@ -26,15 +26,17 @@ impl ProcessNames {
     /// Returns the Windows error when the process list cannot be read, possibly after
     /// `visit` has seen part of it.
     pub fn for_each(&mut self, mut visit: impl FnMut(&str)) -> io::Result<()> {
-        self.for_each_with_id(|_, name| visit(name))
+        self.for_each_with_ids(|_, _, name| visit(name))
     }
 
-    /// Like [`Self::for_each`], with each process's id before its name.
+    /// Like [`Self::for_each`], with each process's id and the id of the process that
+    /// started it before its name. That parent may have exited since, and Windows may have
+    /// given its id to a newer process.
     ///
     /// # Errors
     ///
     /// As for [`Self::for_each`].
-    pub fn for_each_with_id(&mut self, mut visit: impl FnMut(u32, &str)) -> io::Result<()> {
+    pub fn for_each_with_ids(&mut self, mut visit: impl FnMut(u32, u32, &str)) -> io::Result<()> {
         // SAFETY: takes no pointers.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if raw == INVALID_HANDLE_VALUE {
@@ -51,9 +53,9 @@ impl ProcessNames {
         while found != 0 {
             if entry.th32ProcessID == 0 {
                 // Toolhelp calls it "[System Process]"; this is the name matched before.
-                visit(0, "Idle");
+                visit(0, 0, "Idle");
             } else if self.decode(&entry.szExeFile) {
-                visit(entry.th32ProcessID, &self.name);
+                visit(entry.th32ProcessID, entry.th32ParentProcessID, &self.name);
             }
             // SAFETY: as for `Process32FirstW`.
             found = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
@@ -138,22 +140,37 @@ mod tests {
     }
 
     #[test]
-    fn names_this_process_under_its_own_id() {
+    fn names_this_process_and_its_child_with_their_ids() {
         let own_name = std::env::current_exe()
             .unwrap()
             .file_name()
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let mut found = None;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "processes::tests::waits_when_started_as_a_child"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (own_id, child_id) = (std::process::id(), child.id());
+        let mut own = None;
+        let mut child_parent = None;
         ProcessNames::default()
-            .for_each_with_id(|id, name| {
-                if id == std::process::id() {
-                    found = Some(name.to_owned());
+            .for_each_with_ids(|id, parent, name| {
+                if id == own_id {
+                    own = Some(name.to_owned());
+                } else if id == child_id {
+                    child_parent = Some(parent);
                 }
             })
             .unwrap();
-        assert_eq!(found.as_deref(), Some(own_name.as_str()));
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(own.as_deref(), Some(own_name.as_str()));
+        assert_eq!(child_parent, Some(own_id));
     }
 
     #[test]
