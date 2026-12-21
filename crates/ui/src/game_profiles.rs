@@ -155,6 +155,18 @@ impl SavedKeyboardPreset {
     }
 }
 
+/// What one profile slot remembers about its RS and SOCD pairs beyond what the keyboard stores.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PairStore {
+    /// Pairs switched off by the user. The keyboard only holds active pairs, so these live here.
+    pub disabled_socd: Vec<SocdPair>,
+    pub disabled_rapid_switch: Vec<RapidSwitchPair>,
+    /// The keys' own settings from just before their pair was activated.
+    pub key_settings: Vec<KeyHallEffectConfig>,
+}
+
 /// One host-managed software profile slot for a device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -219,6 +231,8 @@ pub struct AppConfig {
     pub preset_names: BTreeMap<String, BTreeMap<u8, String>>,
     /// Host-managed software profiles for devices without multi-slot hardware memory.
     pub software_profiles: BTreeMap<String, DeviceSoftwareProfiles>,
+    /// Disabled pairs and their keys' settings: `device_id -> slot -> store`.
+    pub pair_stores: BTreeMap<String, BTreeMap<u8, PairStore>>,
     /// Automatic game-triggered cross-brand profiles.
     pub game_profiles: Vec<GameProfile>,
     /// Fallback per-device profile slots restored when no configured game is running.
@@ -322,6 +336,7 @@ impl Default for AppConfig {
             notify_on_game_switch: true,
             preset_names: BTreeMap::new(),
             software_profiles: BTreeMap::new(),
+            pair_stores: BTreeMap::new(),
             game_profiles: Vec::new(),
             default_targets: BTreeMap::new(),
             close_to_tray: true,

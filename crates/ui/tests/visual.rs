@@ -512,6 +512,13 @@ fn capture_trigger_states() {
             click(&mut cx, handle, kind);
             save(&mut cx, handle, &format!("triggers-{name}-{suffix}"));
         }
+        click(&mut cx, handle, "paired-type");
+        click(&mut cx, handle, "paired-mode-socd");
+        click(&mut cx, handle, "socd-49-51-enabled");
+        save(&mut cx, handle, &format!("triggers-pair-off-{suffix}"));
+        click(&mut cx, handle, "socd-49-51-enabled");
+        click(&mut cx, handle, "paired-type");
+        click(&mut cx, handle, "paired-mode-dks");
         click(&mut cx, handle, "paired-pick-first");
         click(&mut cx, handle, ("key", 33u64));
         save(&mut cx, handle, &format!("triggers-dks-adding-{suffix}"));

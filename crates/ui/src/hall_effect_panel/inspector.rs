@@ -12,13 +12,14 @@ use gpui_kit::component::{
     h_flex,
     popover::Popover,
     radio::Radio,
+    slider::{Slider, SliderState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    DKS_KEY_CLASS, DKS_KEY_ID_BASE, PairedEntry, PairedKeysUi, PairedMode, PickTarget,
+    DKS_KEY_CLASS, DKS_KEY_ID_BASE, PairId, PairedEntry, PairedKeysUi, PairedMode, PickTarget,
     dks_stage_label, key_chooser, snap_travel, t,
 };
 use crate::app::{AgnoPeriphApp, mm};
@@ -49,11 +50,11 @@ fn needs_two(mode: PairedMode) -> bool {
     matches!(mode, PairedMode::RapidSwitch | PairedMode::Socd)
 }
 
-fn count_of(he: &HallEffectState, mode: PairedMode) -> usize {
+fn count_of(app: &AgnoPeriphApp, he: &HallEffectState, mode: PairedMode) -> usize {
     let snapshot = &he.snapshot;
     match mode {
-        PairedMode::RapidSwitch => snapshot.rapid_switch_pairs.len(),
-        PairedMode::Socd => snapshot.socd_pairs.len(),
+        PairedMode::RapidSwitch => snapshot.rapid_switch_pairs.len() + app.disabled_pairs().1.len(),
+        PairedMode::Socd => snapshot.socd_pairs.len() + app.disabled_pairs().0.len(),
         PairedMode::Dks => snapshot.dks_bindings.len(),
         PairedMode::ModTap => snapshot.mod_tap_bindings.len(),
         PairedMode::Toggle => snapshot.toggle_bindings.len(),
@@ -117,7 +118,7 @@ pub(super) fn render(
         let (body, footer) = add_form(app, layout, occupied, cx);
         (body, Some(footer))
     } else {
-        (configured(app, he, layout, cx), None)
+        (configured(app, he, layout, occupied, cx), None)
     };
 
     panel("paired-keys", cx)
@@ -150,9 +151,9 @@ fn type_select(
             PairedMode::Dks => caps.has_dks(),
             _ => true,
         })
-        .map(|m| (m, count_of(he, m)))
+        .map(|m| (m, count_of(app, he, m)))
         .collect();
-    let used = count_of(he, mode);
+    let used = count_of(app, he, mode);
     let theme = cx.theme();
     let muted = theme.muted_foreground;
 
@@ -279,11 +280,18 @@ fn configured(
     app: &AgnoPeriphApp,
     he: &HallEffectState,
     layout: &KeyLayout,
+    occupied: &std::collections::BTreeMap<KeyIndex, &'static str>,
     cx: &mut Context<AgnoPeriphApp>,
 ) -> AnyElement {
     let mode = app.paired.mode;
     let snapshot = &he.snapshot;
-    let rows: Vec<AnyElement> = match mode {
+    let (socd_off, rs_off) = app.disabled_pairs();
+    let off: Vec<PairedEntry> = match mode {
+        PairedMode::Socd => socd_off.into_iter().map(PairedEntry::Socd).collect(),
+        PairedMode::RapidSwitch => rs_off.into_iter().map(PairedEntry::RapidSwitch).collect(),
+        _ => Vec::new(),
+    };
+    let mut rows: Vec<AnyElement> = match mode {
         PairedMode::RapidSwitch => snapshot
             .rapid_switch_pairs
             .iter()
@@ -351,6 +359,10 @@ fn configured(
             })
             .collect(),
     };
+    rows.extend(
+        off.into_iter()
+            .map(|entry| disabled_entry(app, layout, occupied, entry, cx)),
+    );
     let is_empty = rows.is_empty();
     let line = cx.theme().border;
     v_flex()
@@ -398,12 +410,12 @@ fn control_row(label: impl Into<SharedString>, control: impl IntoElement) -> Div
         .child(control)
 }
 
-/// The keys an entry owns, with its remove action. Hovering outlines them on the board.
+/// The keys an entry owns, with its actions. Hovering outlines them on the board.
 fn entry_head(
     layout: &KeyLayout,
     first: KeyIndex,
     second: Option<KeyIndex>,
-    remove: Button,
+    actions: impl IntoElement,
     cx: &mut Context<AgnoPeriphApp>,
 ) -> AnyElement {
     let keys = (first, second);
@@ -439,8 +451,112 @@ fn entry_head(
             .child(mini_keycap(layout.label(second), cx))
         })
         .child(div().flex_1())
-        .child(remove)
+        .child(actions)
         .into_any_element()
+}
+
+/// Switches a pair on or off without deleting it.
+fn enabled_switch(
+    app: &AgnoPeriphApp,
+    layout: &KeyLayout,
+    entry: PairedEntry,
+    is_enabled: bool,
+    is_blocked: bool,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> Option<MarkedSwitch> {
+    let [a, b] = entry.pair_keys()?;
+    Some(
+        MarkedSwitch::new(pair_element_id(pair_prefix(entry), a, b, "enabled"))
+            .accessibility_label(format!(
+                "Enable pair {} and {}",
+                layout.label(a),
+                layout.label(b)
+            ))
+            .checked(is_enabled)
+            .disabled(app.is_busy() || is_blocked)
+            .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                this.set_pair_enabled(entry, *checked, cx);
+            })),
+    )
+}
+
+fn pair_prefix(entry: PairedEntry) -> &'static str {
+    if matches!(entry, PairedEntry::Socd(_)) {
+        "socd"
+    } else {
+        "rs"
+    }
+}
+
+/// A pair that is switched off: the keyboard doesn't hold it and its keys act on their own.
+fn disabled_entry(
+    app: &AgnoPeriphApp,
+    layout: &KeyLayout,
+    occupied: &std::collections::BTreeMap<KeyIndex, &'static str>,
+    entry: PairedEntry,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> AnyElement {
+    let Some([a, b]) = entry.pair_keys() else {
+        return Empty.into_any_element();
+    };
+    let taken = [a, b]
+        .into_iter()
+        .find_map(|key| occupied.get(&key).map(|owner| (key, *owner)));
+    let prefix = pair_prefix(entry);
+    let remove = Button::new(pair_element_id(&format!("{prefix}-remove"), a, b, "x"))
+        .ghost()
+        .small()
+        .label("Remove")
+        .text_color(cx.theme().danger)
+        .disabled(app.is_busy())
+        .on_click(cx.listener(move |this, _, _, cx| this.remove_disabled_pair(entry, cx)));
+    let actions = h_flex()
+        .gap(dp(4.))
+        .children(enabled_switch(
+            app,
+            layout,
+            entry,
+            false,
+            taken.is_some(),
+            cx,
+        ))
+        .child(remove);
+    let detail = match taken {
+        Some((key, owner)) => format!(
+            "Off. {} is now used by {}. Remove it there to turn this pair on.",
+            layout.label(key),
+            PairedMode::title_of_owner(owner)
+        ),
+        None => "Off. Each key uses its own settings.".to_owned(),
+    };
+    v_flex()
+        .child(entry_head(layout, a, Some(b), actions, cx))
+        .child(note(detail, cx).pt(dp(2.)))
+        .into_any_element()
+}
+
+/// The slider under a pair's actuation stepper.
+fn travel_slider(
+    id: SharedString,
+    slider: Option<Entity<SliderState>>,
+    busy: bool,
+) -> Option<impl IntoElement> {
+    slider.map(|slider| {
+        div()
+            .id(id)
+            .my(dp(-1.))
+            .child(
+                Slider::new(&slider)
+                    .disabled(busy)
+                    .accessibility_label("Pair actuation point"),
+            )
+            .test_support()
+    })
+}
+
+fn pair_slider(app: &AgnoPeriphApp, id: PairId) -> Option<Entity<SliderState>> {
+    let (state, _) = app.controls.as_ref()?.pair_travel.get(&id)?;
+    Some(state.clone())
 }
 
 fn remove_button(
@@ -476,11 +592,23 @@ fn socd_entry(
         PairedEntry::Socd(pair),
         cx,
     );
-    let head = entry_head(layout, a, Some(b), remove, cx);
+    let actions = h_flex()
+        .gap(dp(4.))
+        .children(enabled_switch(
+            app,
+            layout,
+            PairedEntry::Socd(pair),
+            true,
+            false,
+            cx,
+        ))
+        .child(remove);
+    let head = entry_head(layout, a, Some(b), actions, cx);
+    let id = PairId::socd(pair);
     let (first, second) = (layout.label(a), layout.label(b));
     let modes = v_flex()
         .id(pair_element_id("socd-modes", a, b, "group"))
-        .gap(dp(5.))
+        .gap(dp(4.))
         .children(SOCD_CHOICES.map(|(mode, suffix)| {
             Radio::new(pair_element_id("socd-mode", a, b, suffix))
                 .label(socd_label(mode, &first, &second))
@@ -497,7 +625,7 @@ fn socd_entry(
             .accessibility_label("Decrease pair actuation")
             .disabled(busy)
             .on_click(cx.listener(move |this, _, _, cx| this.step_socd_travel(pair, -1, cx))),
-        mm(pair.trigger_point),
+        mm(app.shown_pair_travel(id, pair.trigger_point)),
         "mm",
         Button::new(pair_element_id("socd-travel-inc", a, b, "p"))
             .accessibility_label("Increase pair actuation")
@@ -517,8 +645,13 @@ fn socd_entry(
         .child(head)
         .child(field_label("When both are held", cx))
         .child(modes)
-        .child(div().mt(dp(6.)).h_px().bg(line))
+        .child(div().mt(dp(6.)).mb(dp(4.)).h_px().bg(line))
         .child(control_row("Actuation", travel))
+        .children(travel_slider(
+            pair_element_id("socd-travel", a, b, "slider"),
+            pair_slider(app, id),
+            busy,
+        ))
         .child(control_row("Rapid Trigger", rapid))
         .into_any_element()
 }
@@ -537,13 +670,25 @@ fn rs_entry(
         PairedEntry::RapidSwitch(pair),
         cx,
     );
-    let head = entry_head(layout, a, Some(b), remove, cx);
+    let actions = h_flex()
+        .gap(dp(4.))
+        .children(enabled_switch(
+            app,
+            layout,
+            PairedEntry::RapidSwitch(pair),
+            true,
+            false,
+            cx,
+        ))
+        .child(remove);
+    let head = entry_head(layout, a, Some(b), actions, cx);
+    let id = PairId::rapid_switch(pair);
     let travel = stepper(
         Button::new(pair_element_id("rs-travel-dec", a, b, "m"))
             .accessibility_label("Decrease pair actuation")
             .disabled(busy)
             .on_click(cx.listener(move |this, _, _, cx| this.step_rs_travel(pair, -1, cx))),
-        mm(pair.trigger_point),
+        mm(app.shown_pair_travel(id, pair.trigger_point)),
         "mm",
         Button::new(pair_element_id("rs-travel-inc", a, b, "p"))
             .accessibility_label("Increase pair actuation")
@@ -565,6 +710,11 @@ fn rs_entry(
     v_flex()
         .child(head)
         .child(control_row("Actuation", travel))
+        .children(travel_slider(
+            pair_element_id("rs-travel", a, b, "slider"),
+            pair_slider(app, id),
+            busy,
+        ))
         .child(control_row("Rapid Trigger", rapid))
         .into_any_element()
 }
@@ -679,7 +829,7 @@ fn add_form(
 
     let keys = h_flex()
         .gap(dp(6.))
-        .py(dp(6.))
+        .py(dp(3.))
         .child(pick_slot(
             "paired-draft-first",
             if two { "Key 1" } else { "Key" },
@@ -726,7 +876,8 @@ fn add_form(
         });
     body = match mode {
         PairedMode::Socd | PairedMode::RapidSwitch => {
-            body.child(pair_options(&ui, layout, busy, cx))
+            let slider = app.controls.as_ref().map(|c| c.new_pair_travel.clone());
+            body.child(pair_options(&ui, slider, layout, busy, cx))
         }
         PairedMode::Dks => body.child(dks_options(&ui, busy, cx)),
         PairedMode::ModTap | PairedMode::Toggle => body.child(hold_options(&ui, busy, cx)),
@@ -788,6 +939,7 @@ fn pick_slot(
 
 fn pair_options(
     ui: &PairedKeysUi,
+    slider: Option<Entity<SliderState>>,
     layout: &KeyLayout,
     busy: bool,
     cx: &mut Context<AgnoPeriphApp>,
@@ -802,7 +954,7 @@ fn pair_options(
             .child(
                 v_flex()
                     .id("paired-socd-modes")
-                    .gap(dp(7.))
+                    .gap(dp(4.))
                     .children(SOCD_CHOICES.map(|(mode, suffix)| {
                         Radio::new(SharedString::from(format!("paired-socd-{suffix}")))
                             .label(socd_label(mode, &first, &second))
@@ -814,7 +966,7 @@ fn pair_options(
                             }))
                     })),
             )
-            .child(div().mt(dp(8.)).mb(dp(2.)).h_px().bg(cx.theme().border))
+            .child(div().mt(dp(6.)).mb(dp(4.)).h_px().bg(cx.theme().border))
     });
     let travel = stepper(
         Button::new("paired-travel-dec")
@@ -840,6 +992,7 @@ fn pair_options(
     v_flex()
         .children(modes)
         .child(control_row("Actuation", travel))
+        .children(travel_slider("paired-travel-slider".into(), slider, busy))
         .child(control_row("Rapid Trigger", rapid))
         .into_any_element()
 }

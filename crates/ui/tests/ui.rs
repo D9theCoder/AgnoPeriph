@@ -1234,6 +1234,106 @@ fn paired_keys_have_separate_travel_and_rt_and_disable_matrix_selection(cx: &mut
 }
 
 #[gpui_kit::test]
+fn pair_actuation_sliders_set_the_pair_travel(cx: &mut TestAppContext) {
+    let (handle, app) = open_app(cx, MockPeripheralService::new());
+    click(cx, handle, device_element_id(&keyboard()));
+    let he = |cx: &mut TestAppContext| keyboard_snapshot(cx, &app).hall_effect.unwrap().snapshot;
+
+    // A click lands on the middle of the 0.10 to 3.40 mm track.
+    click(cx, handle, "socd-travel-49-51-slider");
+    let socd = he(cx).socd_pairs[0].trigger_point.as_hundredths();
+    assert!((170..=180).contains(&socd), "{socd}");
+
+    pick_paired_type(cx, handle, "paired-mode-rs");
+    let rs = he(cx).rapid_switch_pairs[0];
+    let id = format!("rs-travel-{}-{}-slider", rs.key_a.value(), rs.key_b.value());
+    click(cx, handle, gpui_kit::SharedString::from(id));
+    let travel = he(cx).rapid_switch_pairs[0].trigger_point.as_hundredths();
+    assert!((170..=180).contains(&travel), "{travel}");
+
+    click(cx, handle, "paired-pick-first");
+    click(cx, handle, key_id(KEY_Q));
+    click(cx, handle, key_id(KEY_E));
+    click(cx, handle, "paired-travel-slider");
+    click(cx, handle, "paired-add");
+    let travel = he(cx).rapid_switch_pairs[1].trigger_point.as_hundredths();
+    assert!((170..=180).contains(&travel), "{travel}");
+}
+
+#[gpui_kit::test]
+fn a_disabled_pair_keeps_its_settings_and_frees_its_keys(cx: &mut TestAppContext) {
+    let (handle, app) = open_app(cx, MockPeripheralService::new());
+    click(cx, handle, device_element_id(&keyboard()));
+    click(cx, handle, "dry-run");
+    click(cx, handle, "ok");
+    let he = |cx: &mut TestAppContext| keyboard_snapshot(cx, &app).hall_effect.unwrap().snapshot;
+
+    // With A + D off, the new pair's entry comes first in the panel.
+    click(cx, handle, "socd-49-51-enabled");
+    assert_eq!(he(cx).socd_pairs, []);
+
+    // Q gets its own travel, then joins a SOCD pair with E.
+    click(cx, handle, key_id(KEY_Q));
+    click(cx, handle, "actuation-inc");
+    apply(cx, handle);
+    let own = key_actuation(cx, &app, KEY_Q);
+    assert_ne!(own, 120);
+    click(cx, handle, "paired-pick-first");
+    click(cx, handle, key_id(KEY_Q));
+    click(cx, handle, key_id(KEY_E));
+    click(cx, handle, "paired-travel-inc");
+    click(cx, handle, "paired-add");
+    let pair = he(cx).socd_pairs[0];
+    let id = |suffix: &str| ElementId::Name(format!("socd-{KEY_Q}-{KEY_E}-{suffix}").into());
+    click(cx, handle, key_id(KEY_Q));
+    cx.update(|cx| assert!(!app.read(cx).selected_keys().contains(&KeyIndex::new(KEY_Q))));
+
+    click(cx, handle, id("enabled"));
+    assert_eq!(he(cx).socd_pairs, [], "the keyboard drops the pair");
+    assert_eq!(
+        key_actuation(cx, &app, KEY_Q),
+        own,
+        "not reset to a default"
+    );
+    cx.update(|cx| assert_eq!(app.read(cx).banner(), None));
+
+    // Its keys are edited like any other.
+    click(cx, handle, "clear-keys");
+    click(cx, handle, key_id(KEY_Q));
+    click(cx, handle, "actuation-inc");
+    apply(cx, handle);
+    let edited = key_actuation(cx, &app, KEY_Q);
+    assert_ne!(edited, own);
+
+    // It belongs to its preset and survives switching away and back.
+    click(cx, handle, ("preset", 1u64));
+    assert!(!exists(cx, handle, id("enabled")));
+    click(cx, handle, ("preset", 0u64));
+    assert!(exists(cx, handle, id("enabled")));
+
+    click(cx, handle, id("enabled"));
+    assert_eq!(he(cx).socd_pairs, [pair], "enabled with its old settings");
+    click(cx, handle, id("enabled"));
+    assert_eq!(key_actuation(cx, &app, KEY_Q), edited);
+
+    // A key taken by another function blocks enabling; removing deletes the pair for good.
+    pick_paired_type(cx, handle, "paired-mode-rs");
+    click(cx, handle, "paired-pick-first");
+    click(cx, handle, key_id(KEY_Q));
+    click(cx, handle, key_id(KEY_E));
+    click(cx, handle, "paired-add");
+    pick_paired_type(cx, handle, "paired-mode-socd");
+    let switch = id("enabled");
+    let is_blocked = cx
+        .update_window(handle, |_, window, _| window.find(switch).disabled())
+        .unwrap();
+    assert_eq!(is_blocked, Some(true));
+    let remove = format!("socd-remove-{KEY_Q}-{KEY_E}-x");
+    click(cx, handle, gpui_kit::SharedString::from(remove));
+    assert!(!exists(cx, handle, id("enabled")));
+}
+
+#[gpui_kit::test]
 fn workspace_scrolls_at_the_default_window_size(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let service: Arc<dyn PeripheralService> = Arc::new(MockPeripheralService::new());

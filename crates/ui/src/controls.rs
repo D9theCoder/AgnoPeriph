@@ -3,12 +3,15 @@
 //! The app entity outlives its window when AgnoPeriph runs in the notification area, so
 //! these entities are rebuilt by [`AgnoPeriphApp::attach_window`] for every new window.
 
+use std::collections::BTreeMap;
+
 use agnoperiph_core::TravelHundredthsMm;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::*;
 
 use crate::app::AgnoPeriphApp;
+use crate::hall_effect_panel::PairId;
 
 /// Which value a slider edits; one subscription per slider routes events by role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +19,10 @@ pub(crate) enum SliderRole {
     Travel,
     RtPress,
     RtRelease,
+    /// Actuation of the pair being added.
+    NewPairTravel,
+    /// Actuation of a configured pair.
+    PairTravel(PairId),
     Brightness,
     Speed,
 }
@@ -86,6 +93,9 @@ pub(crate) struct Controls {
     pub(crate) travel: Entity<SliderState>,
     pub(crate) rt_press: Entity<SliderState>,
     pub(crate) rt_release: Entity<SliderState>,
+    pub(crate) new_pair_travel: Entity<SliderState>,
+    /// One slider per active pair, kept in step by [`Self::sync_pair_sliders`].
+    pub(crate) pair_travel: BTreeMap<PairId, (Entity<SliderState>, Subscription)>,
     pub(crate) brightness: Entity<SliderState>,
     pub(crate) speed: Entity<SliderState>,
     pub(crate) hex: Entity<InputState>,
@@ -132,6 +142,8 @@ impl Controls {
             travel: slider(travel_range, travel_range.min, cx),
             rt_press: slider(rt_range, rt_range.min, cx),
             rt_release: slider(rt_range, rt_range.min, cx),
+            new_pair_travel: slider(travel_range, travel_range.min, cx),
+            pair_travel: BTreeMap::new(),
             brightness: slider(percent, 100.0, cx),
             speed: slider(
                 SliderRange::new(0.0_f32, speed_max.max(1.0), 1.0_f32),
@@ -160,6 +172,7 @@ impl Controls {
             (&self.travel, SliderRole::Travel),
             (&self.rt_press, SliderRole::RtPress),
             (&self.rt_release, SliderRole::RtRelease),
+            (&self.new_pair_travel, SliderRole::NewPairTravel),
             (&self.brightness, SliderRole::Brightness),
             (&self.speed, SliderRole::Speed),
         ];
@@ -174,17 +187,7 @@ impl Controls {
         ];
         let mut subscriptions = Vec::with_capacity(sliders.len() + inputs.len());
         for (state, role) in sliders {
-            subscriptions.push(cx.subscribe_in(
-                state,
-                window,
-                move |this, _, event: &SliderEvent, window, cx| {
-                    let (value, released) = match event {
-                        SliderEvent::Change(value) => (single(*value), false),
-                        SliderEvent::Release(value) => (single(*value), true),
-                    };
-                    this.on_slider(role, value, released, window, cx);
-                },
-            ));
+            subscriptions.push(subscribe_slider(state, role, window, cx));
         }
         for (state, role) in inputs {
             subscriptions.push(cx.subscribe_in(
@@ -198,6 +201,47 @@ impl Controls {
         }
         subscriptions
     }
+
+    /// Adds and drops sliders to match `pairs`, then moves each to its pair's travel.
+    pub(crate) fn sync_pair_sliders(
+        &mut self,
+        pairs: &[(PairId, TravelHundredthsMm)],
+        window: &mut Window,
+        cx: &mut Context<AgnoPeriphApp>,
+    ) {
+        self.pair_travel
+            .retain(|id, _| pairs.iter().any(|(pair, _)| pair == id));
+        for &(id, travel) in pairs {
+            let value = f32::from(travel.as_hundredths());
+            if let Some((state, _)) = self.pair_travel.get(&id) {
+                sync_slider(state, value, window, cx);
+            } else {
+                let state = slider(self.travel_range, value, cx);
+                let subscription = subscribe_slider(&state, SliderRole::PairTravel(id), window, cx);
+                self.pair_travel.insert(id, (state, subscription));
+                cx.notify();
+            }
+        }
+    }
+}
+
+fn subscribe_slider(
+    state: &Entity<SliderState>,
+    role: SliderRole,
+    window: &mut Window,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> Subscription {
+    cx.subscribe_in(
+        state,
+        window,
+        move |this, _, event: &SliderEvent, window, cx| {
+            let (value, released) = match event {
+                SliderEvent::Change(value) => (single(*value), false),
+                SliderEvent::Release(value) => (single(*value), true),
+            };
+            this.on_slider(role, value, released, window, cx);
+        },
+    )
 }
 
 /// Sets `state` to `value` only when it differs, so syncing never fights a drag.

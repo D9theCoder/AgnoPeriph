@@ -1339,6 +1339,7 @@ impl AgnoPeriphApp {
 
     /// Queues a write job. A device's jobs run strictly one after another.
     pub(crate) fn enqueue(&mut self, job: WriteJob, cx: &mut Context<Self>) {
+        self.forget_rewritten_key_settings(&job);
         self.queue.push_back(job);
         self.pump_queue(cx);
         cx.notify();
@@ -1503,6 +1504,9 @@ impl AgnoPeriphApp {
         cx: &mut Context<Self>,
     ) {
         self.in_flight.remove(device);
+        if self.selected.as_ref() == Some(device) {
+            self.paired.dragged_travel = None;
+        }
         let has_failed = failure.is_some();
         // A software switch whose preset already matches the keyboard writes nothing.
         let has_written = last.is_some() || has_failed;
@@ -2615,7 +2619,11 @@ impl AgnoPeriphApp {
         cx: &mut Context<Self>,
     ) {
         match role {
-            SliderRole::Travel | SliderRole::RtPress | SliderRole::RtRelease => {
+            SliderRole::Travel
+            | SliderRole::RtPress
+            | SliderRole::RtRelease
+            | SliderRole::NewPairTravel
+            | SliderRole::PairTravel(_) => {
                 hall_effect_panel::on_slider(self, role, value, released, cx);
             }
             SliderRole::Brightness | SliderRole::Speed => {

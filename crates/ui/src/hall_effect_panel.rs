@@ -21,11 +21,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{AgnoPeriphApp, DraftScope, JobOrigin, mm};
-use crate::backend::{DeviceSnapshot, HallEffectState, SettingChange};
+use crate::app::{AgnoPeriphApp, DraftScope, JobOrigin, WriteJob, mm};
+use crate::backend::{ActuationTarget, DeviceSnapshot, HallEffectState, SettingChange};
 use crate::controls::{SliderRole, sync_slider, to_units};
 use crate::design::{dp, tokens};
 use crate::draft::{ChangeId, EditKey};
+use crate::game_profiles::PairStore;
 use crate::icons::{AdvancedIcon, advanced_svg};
 use crate::key_matrix::{self, BOARD_WIDTH, KeyContent, KeyFace, KeyTone};
 use crate::keycodes::{HID_KEYS, KeyGroup, hid_name};
@@ -184,6 +185,8 @@ pub(crate) struct PairedKeysUi {
     pub(crate) is_menu_open: bool,
     /// Keys of the configured entry under the pointer, outlined on the board.
     pub(crate) hovered: Option<(KeyIndex, Option<KeyIndex>)>,
+    /// A configured pair's travel while its slider is dragged, until the write lands.
+    pub(crate) dragged_travel: Option<(PairId, TravelHundredthsMm)>,
 }
 
 impl Default for PairedKeysUi {
@@ -224,6 +227,7 @@ impl Default for PairedKeysUi {
             conflict: None,
             is_menu_open: false,
             hovered: None,
+            dragged_travel: None,
         }
     }
 }
@@ -704,8 +708,194 @@ impl AgnoPeriphApp {
                 ))]
             }
         };
+        if let (PairedMode::RapidSwitch | PairedMode::Socd, Some(second)) = (ui.mode, ui.second) {
+            self.remember_key_settings([first, second]);
+        }
         self.paired.reset_flow();
         self.apply_changes(changes, JobOrigin::User(DraftScope::None), cx);
+    }
+
+    fn pair_store(&self) -> Option<&PairStore> {
+        let device = self.selected_device_id()?;
+        let slot = self.current_slot(device).unwrap_or(0);
+        self.config.pair_stores.get(device.as_str())?.get(&slot)
+    }
+
+    fn update_pair_store(&mut self, update: impl FnOnce(&mut PairStore)) {
+        let Some(device) = self.selected_device_id().cloned() else {
+            return;
+        };
+        let slot = self.current_slot(&device).unwrap_or(0);
+        let store = self
+            .config
+            .pair_stores
+            .entry(device.as_str().to_owned())
+            .or_default()
+            .entry(slot)
+            .or_default();
+        update(store);
+        self.save_config();
+    }
+
+    /// The active preset's disabled pairs. One the keyboard still runs counts as active, which
+    /// also covers a disable that failed or was only previewed in a dry run.
+    fn disabled_pairs(&self) -> (Vec<SocdPair>, Vec<RapidSwitchPair>) {
+        let (Some(store), Some(he)) = (self.pair_store(), self.hall_effect_state()) else {
+            return (Vec::new(), Vec::new());
+        };
+        let active: Vec<PairId> = active_pairs(he).into_iter().map(|(id, _)| id).collect();
+        let is_off = |id: PairId| !active.iter().any(|other| other.is_same_pair(id));
+        (
+            store
+                .disabled_socd
+                .iter()
+                .copied()
+                .filter(|pair| is_off(PairId::socd(*pair)))
+                .collect(),
+            store
+                .disabled_rapid_switch
+                .iter()
+                .copied()
+                .filter(|pair| is_off(PairId::rapid_switch(*pair)))
+                .collect(),
+        )
+    }
+
+    /// Keeps the keys' own settings from before their pair takes over.
+    fn remember_key_settings(&mut self, keys: [KeyIndex; 2]) {
+        let Some(he) = self.selected_raw().and_then(|d| d.hall_effect.as_ref()) else {
+            return;
+        };
+        let settings: Vec<KeyHallEffectConfig> = keys
+            .iter()
+            .filter_map(|&key| he.key(key).copied())
+            .collect();
+        self.update_pair_store(|store| {
+            store.key_settings.retain(|k| !keys.contains(&k.key));
+            store.key_settings.extend(settings);
+        });
+    }
+
+    /// Writes that give `keys` back the settings they had before their pair was activated.
+    fn key_restore_changes(&self, keys: [KeyIndex; 2]) -> Vec<SettingChange> {
+        let Some(he) = self.selected_raw().and_then(|d| d.hall_effect.as_ref()) else {
+            return Vec::new();
+        };
+        let caps = &he.capabilities;
+        let saved = self.pair_store().map_or(&[][..], |s| &s.key_settings);
+        let mut changes = Vec::new();
+        for key in keys {
+            let Some(config) = saved.iter().find(|k| k.key == key).or_else(|| he.key(key)) else {
+                continue;
+            };
+            // Limits can have changed since, such as the step of the extreme mode.
+            if caps.validate_actuation(config.actuation).is_ok() {
+                changes.push(SettingChange::Actuation {
+                    target: ActuationTarget::Key(key),
+                    point: config.actuation,
+                });
+            }
+            if caps.has_rapid_trigger()
+                && caps.validate_rapid_trigger(&config.rapid_trigger).is_ok()
+            {
+                changes.push(SettingChange::RapidTrigger {
+                    key,
+                    config: config.rapid_trigger,
+                });
+            }
+        }
+        changes
+    }
+
+    /// Drops remembered key settings that `job` replaces with newer ones.
+    pub(crate) fn forget_rewritten_key_settings(&mut self, job: &WriteJob) {
+        if self.is_dry_run() || matches!(job.origin, JobOrigin::ProfileSwitch { .. }) {
+            return;
+        }
+        let slot = self.current_slot(&job.device).unwrap_or(0);
+        let Some(store) = self
+            .config
+            .pair_stores
+            .get_mut(job.device.as_str())
+            .and_then(|slots| slots.get_mut(&slot))
+        else {
+            return;
+        };
+        let before = store.key_settings.len();
+        store.key_settings.retain(|saved| {
+            !job.changes.iter().any(|change| match change {
+                SettingChange::Actuation { target, .. } => match target {
+                    ActuationTarget::Key(key) => *key == saved.key,
+                    ActuationTarget::AllKeys => true,
+                },
+                SettingChange::RapidTrigger { key, .. } => *key == saved.key,
+                SettingChange::ActuationMany { keys, .. }
+                | SettingChange::RapidTriggerMany { keys, .. } => keys.contains(&saved.key),
+                _ => false,
+            })
+        });
+        if store.key_settings.len() != before {
+            self.save_config();
+        }
+    }
+
+    /// Switches an RS or SOCD pair on or off, keeping its settings while it is off.
+    fn set_pair_enabled(&mut self, entry: PairedEntry, enabled: bool, cx: &mut Context<Self>) {
+        let Some(keys) = entry.pair_keys() else {
+            return;
+        };
+        if self.is_busy() || self.is_loading() || self.is_selected_loading() {
+            return;
+        }
+        let Some(he) = self.hall_effect_state() else {
+            return;
+        };
+        let change = match entry {
+            PairedEntry::Socd(pair) => {
+                let mut pairs = he.snapshot.socd_pairs.clone();
+                pairs.retain(|p| !PairId::socd(*p).is_same_pair(PairId::socd(pair)));
+                if enabled {
+                    pairs.push(pair);
+                }
+                SettingChange::Socd(pairs)
+            }
+            PairedEntry::RapidSwitch(pair) => {
+                let mut pairs = he.snapshot.rapid_switch_pairs.clone();
+                pairs
+                    .retain(|p| !PairId::rapid_switch(*p).is_same_pair(PairId::rapid_switch(pair)));
+                if enabled {
+                    pairs.push(pair);
+                }
+                SettingChange::RapidSwitch(pairs)
+            }
+            _ => return,
+        };
+        let mut changes = vec![change];
+        self.paired.hovered = None;
+        if enabled {
+            self.remember_key_settings(keys);
+            for key in keys {
+                self.selected_keys.remove(&key);
+            }
+        } else {
+            changes.extend(self.key_restore_changes(keys));
+            self.update_pair_store(|store| {
+                store.forget_disabled(entry);
+                match entry {
+                    PairedEntry::Socd(pair) => store.disabled_socd.push(pair),
+                    PairedEntry::RapidSwitch(pair) => store.disabled_rapid_switch.push(pair),
+                    _ => {}
+                }
+            });
+        }
+        self.apply_changes(changes, JobOrigin::User(DraftScope::None), cx);
+    }
+
+    /// Deletes a disabled pair. The keyboard doesn't hold it, so nothing is written.
+    fn remove_disabled_pair(&mut self, entry: PairedEntry, cx: &mut Context<Self>) {
+        self.paired.hovered = None;
+        self.update_pair_store(|store| store.forget_disabled(entry));
+        cx.notify();
     }
 
     fn remove_paired(&mut self, entry: PairedEntry, cx: &mut Context<Self>) {
@@ -735,7 +925,13 @@ impl AgnoPeriphApp {
             PairedEntry::ModTap { slot, key } => SettingChange::ClearModTap { slot, key },
             PairedEntry::Toggle { slot, key } => SettingChange::ClearToggleKey { slot, key },
         };
-        self.apply_change(change, cx);
+        let mut changes = vec![change];
+        if let Some(keys) = entry.pair_keys() {
+            changes.extend(self.key_restore_changes(keys));
+            // A pair enabled again is still on record; it must not come back as disabled.
+            self.update_pair_store(|store| store.forget_disabled(entry));
+        }
+        self.apply_changes(changes, JobOrigin::User(DraftScope::None), cx);
     }
 
     fn set_pair_trigger_point(&mut self, value: i32, cx: &mut Context<Self>) {
@@ -867,6 +1063,46 @@ impl AgnoPeriphApp {
         }
     }
 
+    /// A configured pair's travel, following its slider while that is dragged.
+    fn shown_pair_travel(&self, id: PairId, stored: TravelHundredthsMm) -> TravelHundredthsMm {
+        self.paired
+            .dragged_travel
+            .filter(|(dragged, _)| *dragged == id)
+            .map_or(stored, |(_, travel)| travel)
+    }
+
+    /// Follows a pair's slider and writes the travel once it is released.
+    fn drag_pair_travel(&mut self, id: PairId, value: i32, released: bool, cx: &mut Context<Self>) {
+        let Some(he) = self.hall_effect_state() else {
+            return;
+        };
+        let caps = &he.capabilities;
+        let next = snap_travel(
+            value,
+            caps.actuation_min,
+            caps.actuation_max,
+            caps.actuation_step,
+        );
+        let snapshot = &he.snapshot;
+        let mut socd = snapshot.socd_pairs.iter().copied();
+        let socd = socd.find(|p| PairId::socd(*p) == id);
+        let mut rapid = snapshot.rapid_switch_pairs.iter().copied();
+        let rapid = rapid.find(|p| PairId::rapid_switch(*p) == id);
+        self.paired.dragged_travel = Some((id, next));
+        if released {
+            if let Some(pair) = socd.filter(|p| p.trigger_point != next) {
+                self.update_socd_pair(pair, |p| p.with_trigger_point(next), cx);
+            } else if let Some(pair) = rapid.filter(|p| p.trigger_point != next) {
+                self.update_rs_pair(pair, |p| p.with_trigger_point(next), cx);
+            }
+            if !self.is_busy() {
+                self.paired.dragged_travel = None;
+                self.request_sync(cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn set_rs_rt(&mut self, target: RapidSwitchPair, enabled: bool, cx: &mut Context<Self>) {
         if target.rapid_trigger != enabled {
             self.update_rs_pair(target, |p| p.with_rapid_trigger(enabled), cx);
@@ -899,15 +1135,96 @@ enum PairedEntry {
     Toggle { slot: u8, key: KeyIndex },
 }
 
+impl PairedEntry {
+    /// Both keys of an RS or SOCD pair; `None` for the single-key functions.
+    fn pair_keys(self) -> Option<[KeyIndex; 2]> {
+        match self {
+            Self::RapidSwitch(pair) => Some([pair.key_a, pair.key_b]),
+            Self::Socd(pair) => Some([pair.key_a, pair.key_b]),
+            Self::Dks(_) | Self::ModTap { .. } | Self::Toggle { .. } => None,
+        }
+    }
+}
+
+/// Identity of a configured RS or SOCD pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PairId {
+    is_socd: bool,
+    key_a: KeyIndex,
+    key_b: KeyIndex,
+}
+
+impl PairId {
+    fn socd(pair: SocdPair) -> Self {
+        Self {
+            is_socd: true,
+            key_a: pair.key_a,
+            key_b: pair.key_b,
+        }
+    }
+
+    fn rapid_switch(pair: RapidSwitchPair) -> Self {
+        Self {
+            is_socd: false,
+            key_a: pair.key_a,
+            key_b: pair.key_b,
+        }
+    }
+
+    /// Same type and keys, in either order.
+    fn is_same_pair(self, other: Self) -> bool {
+        self.is_socd == other.is_socd
+            && ((self.key_a, self.key_b) == (other.key_a, other.key_b)
+                || (self.key_a, self.key_b) == (other.key_b, other.key_a))
+    }
+}
+
+impl PairStore {
+    fn forget_disabled(&mut self, entry: PairedEntry) {
+        match entry {
+            PairedEntry::Socd(pair) => self
+                .disabled_socd
+                .retain(|p| !PairId::socd(*p).is_same_pair(PairId::socd(pair))),
+            PairedEntry::RapidSwitch(pair) => self
+                .disabled_rapid_switch
+                .retain(|p| !PairId::rapid_switch(*p).is_same_pair(PairId::rapid_switch(pair))),
+            PairedEntry::Dks(_) | PairedEntry::ModTap { .. } | PairedEntry::Toggle { .. } => {}
+        }
+    }
+}
+
+/// Every active RS and SOCD pair with its travel.
+fn active_pairs(he: &HallEffectState) -> Vec<(PairId, TravelHundredthsMm)> {
+    let socd = he.snapshot.socd_pairs.iter();
+    let rapid = he.snapshot.rapid_switch_pairs.iter();
+    socd.map(|p| (PairId::socd(*p), p.trigger_point))
+        .chain(rapid.map(|p| (PairId::rapid_switch(*p), p.trigger_point)))
+        .collect()
+}
+
 pub(crate) fn sync_controls(
     app: &mut AgnoPeriphApp,
     window: &mut Window,
     cx: &mut Context<AgnoPeriphApp>,
 ) {
     let key_values = app.key_values();
+    let new_pair_travel = app.paired.pair_trigger_point;
+    let pairs: Vec<_> = app
+        .hall_effect_state()
+        .map_or_default(active_pairs)
+        .into_iter()
+        .map(|(id, travel)| (id, app.shown_pair_travel(id, travel)))
+        .collect();
     let Some(controls) = app.controls.as_mut() else {
         return;
     };
+    controls.sync_pair_sliders(&pairs, window, cx);
+    sync_slider(
+        &controls.new_pair_travel,
+        f32::from(new_pair_travel.as_hundredths()),
+        window,
+        cx,
+    );
     let (travel, rt_press, rt_release) = (
         controls.travel.clone(),
         controls.rt_press.clone(),
@@ -943,6 +1260,8 @@ pub(crate) fn on_slider(
         SliderRole::Travel => app.set_actuation_draft(units, true, cx),
         SliderRole::RtPress => app.set_sensitivity(true, units, true, cx),
         SliderRole::RtRelease => app.set_sensitivity(false, units, true, cx),
+        SliderRole::NewPairTravel => app.set_pair_trigger_point(units, cx),
+        SliderRole::PairTravel(id) => app.drag_pair_travel(id, units, released, cx),
         _ => {}
     }
     if released {
@@ -961,7 +1280,7 @@ fn deadzones_of(he: &HallEffectState) -> (TravelHundredthsMm, TravelHundredthsMm
 /// Narrowest panel that still sits beside the board.
 const MIN_INSPECTOR_WIDTH: f32 = 220.0;
 const BOARD_GAP: f32 = 16.0;
-const SELECTION_BAR_HEIGHT: f32 = 38.0;
+const SELECTION_BAR_HEIGHT: f32 = 46.0;
 /// Narrowest tool panel before the row below the board wraps.
 const MIN_TOOL_WIDTH: f32 = 260.0;
 
@@ -1080,7 +1399,7 @@ fn render_selection_bar(
     h_flex()
         .id("selection-rail")
         .w_full()
-        .h(dp(34.))
+        .h(dp(42.))
         .gap(dp(6.))
         .child(
             div()
