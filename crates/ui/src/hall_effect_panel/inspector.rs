@@ -130,6 +130,9 @@ pub(super) fn render(
             div()
                 .id("paired-body")
                 .min_h_0()
+                // Scrolling clips the sides too, which cut slider thumbs at either end.
+                .mx(dp(-14.))
+                .px(dp(14.))
                 .when(height.is_some(), |this| this.flex_1().overflow_y_scroll())
                 .child(block(body)),
         )

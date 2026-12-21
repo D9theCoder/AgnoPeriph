@@ -22,7 +22,7 @@ use agnoperiph::backend::{
     MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID,
     MockPeripheralService, PeripheralService, UnavailableDevice,
 };
-use agnoperiph::game_profiles::ConfigLoadError;
+use agnoperiph::game_profiles::{ConfigLoadError, DetectedGame, GameSource};
 use agnoperiph::key_tester::LIVE_POLL_INTERVAL;
 use agnoperiph::{AgnoPeriphApp, AppOptions, KeyboardTab, device_element_id};
 use agnoperiph_core::{ConnectionKind, DeviceId, KeyIndex, KeyTravelSample, TravelHundredthsMm};
@@ -481,6 +481,21 @@ fn capture_game_profile_screens() {
             gpui_kit::SharedString::from(format!("game-profile-{id}")),
         );
         save(&mut cx, handle, &format!("games-profile-{suffix}"));
+
+        let options = AppOptions::default().with_game_discovery(|| {
+            (1..=12)
+                .map(|n| {
+                    let exe = format!("game{n}.exe");
+                    let path = format!(r"C:\Games\{exe}");
+                    DetectedGame::new(format!("Game {n}"), exe, path, GameSource::Steam)
+                })
+                .collect()
+        });
+        let (handle, _) = open_with_options(&mut cx, MockPeripheralService::new(), 1200.0, options);
+        set_theme(&mut cx, handle, mode);
+        click(&mut cx, handle, "nav-game-profiles");
+        click(&mut cx, handle, "scan-games");
+        save(&mut cx, handle, &format!("games-scanned-{suffix}"));
     }
 }
 
@@ -514,6 +529,15 @@ fn capture_trigger_states() {
         }
         click(&mut cx, handle, "paired-type");
         click(&mut cx, handle, "paired-mode-socd");
+        for (key, name) in [("home", "min"), ("end", "max")] {
+            click(&mut cx, handle, "socd-travel-49-51-slider");
+            cx.update_window(handle, |_, window, cx| {
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx)
+            })
+            .expect("keystroke");
+            settle(&mut cx, handle);
+            save(&mut cx, handle, &format!("triggers-pair-{name}-{suffix}"));
+        }
         click(&mut cx, handle, "socd-49-51-enabled");
         save(&mut cx, handle, &format!("triggers-pair-off-{suffix}"));
         click(&mut cx, handle, "socd-49-51-enabled");

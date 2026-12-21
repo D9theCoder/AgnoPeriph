@@ -1016,6 +1016,9 @@ fn render_discovery(
                     v_flex()
                         .id("detected-games")
                         .max_h_80()
+                        // Room for the focus rings that scrolling would clip at the sides.
+                        .mx(dp(-4.))
+                        .px(dp(4.))
                         .overflow_y_scroll()
                         // The list scrolls itself; keep the eased workspace scroll from moving too.
                         .on_scroll(|_, _, cx| cx.stop_propagation())

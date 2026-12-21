@@ -559,6 +559,8 @@ fn key_content(
             .left(dp(5.))
             .top(dp(4.))
             .max_w(dp(width - 8.0))
+            // The tails of "PgUp" hang below its one-em line box.
+            .pb(dp(3.))
             .overflow_hidden()
     };
     match &face.content {
