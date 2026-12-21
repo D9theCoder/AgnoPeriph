@@ -19,12 +19,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    DKS_KEY_CLASS, DKS_KEY_ID_BASE, PairId, PairedEntry, PairedKeysUi, PairedMode, PickTarget,
-    dks_stage_label, key_chooser, snap_travel, t,
+    PairId, PairedEntry, PairedKeysUi, PairedMode, PickTarget, dks_stage_label, key_chooser,
+    snap_travel, t,
 };
 use crate::app::{AgnoPeriphApp, mm};
-use crate::backend::HallEffectState;
+use crate::backend::{HallEffectState, SettingChange, dks_key};
 use crate::design::{dp, tokens};
+use crate::game_profiles::KeyFunction;
 use crate::icons::advanced_svg;
 use crate::keycodes::hid_name;
 use crate::keymap::KeyLayout;
@@ -55,9 +56,9 @@ fn count_of(app: &AgnoPeriphApp, he: &HallEffectState, mode: PairedMode) -> usiz
     match mode {
         PairedMode::RapidSwitch => snapshot.rapid_switch_pairs.len() + app.disabled_pairs().1.len(),
         PairedMode::Socd => snapshot.socd_pairs.len() + app.disabled_pairs().0.len(),
-        PairedMode::Dks => snapshot.dks_bindings.len(),
-        PairedMode::ModTap => snapshot.mod_tap_bindings.len(),
-        PairedMode::Toggle => snapshot.toggle_bindings.len(),
+        PairedMode::Dks => snapshot.dks_bindings.len() + app.disabled_functions(mode).len(),
+        PairedMode::ModTap => snapshot.mod_tap_bindings.len() + app.disabled_functions(mode).len(),
+        PairedMode::Toggle => snapshot.toggle_bindings.len() + app.disabled_functions(mode).len(),
     }
 }
 
@@ -285,12 +286,6 @@ fn configured(
 ) -> AnyElement {
     let mode = app.paired.mode;
     let snapshot = &he.snapshot;
-    let (socd_off, rs_off) = app.disabled_pairs();
-    let off: Vec<PairedEntry> = match mode {
-        PairedMode::Socd => socd_off.into_iter().map(PairedEntry::Socd).collect(),
-        PairedMode::RapidSwitch => rs_off.into_iter().map(PairedEntry::RapidSwitch).collect(),
-        _ => Vec::new(),
-    };
     let mut rows: Vec<AnyElement> = match mode {
         PairedMode::RapidSwitch => snapshot
             .rapid_switch_pairs
@@ -311,58 +306,48 @@ fn configured(
             .mod_tap_bindings
             .iter()
             .map(|binding| {
-                let remove = remove_button(
-                    app,
-                    SharedString::from(format!("mt-remove-{}", binding.slot)),
-                    PairedEntry::ModTap {
-                        slot: binding.slot,
-                        key: binding.key,
-                    },
-                    cx,
-                );
-                let head = entry_head(layout, binding.key, None, remove, cx);
+                let function = KeyFunction::ModTap(*binding);
                 let detail = format!(
                     "Tap sends {}, hold sends {} after {} ms.",
                     hid_name(u16::from(binding.tap_keycode.1)),
                     hid_name(u16::from(binding.hold_keycode.1)),
                     binding.hold_delay_ms
                 );
-                v_flex()
-                    .child(head)
-                    .child(note(detail, cx))
-                    .into_any_element()
+                function_entry(app, layout, &function, detail, cx)
             })
             .collect(),
         PairedMode::Toggle => snapshot
             .toggle_bindings
             .iter()
             .map(|binding| {
-                let remove = remove_button(
-                    app,
-                    SharedString::from(format!("tgl-remove-{}", binding.slot)),
-                    PairedEntry::Toggle {
-                        slot: binding.slot,
-                        key: binding.key,
-                    },
-                    cx,
-                );
-                let head = entry_head(layout, binding.key, None, remove, cx);
+                let function = KeyFunction::Toggle(*binding);
                 let detail = format!(
                     "Latches {} when tapped within {} ms.",
                     hid_name(u16::from(binding.keycode.1)),
                     binding.delay_ms
                 );
-                v_flex()
-                    .child(head)
-                    .child(note(detail, cx))
-                    .into_any_element()
+                function_entry(app, layout, &function, detail, cx)
             })
             .collect(),
     };
-    rows.extend(
-        off.into_iter()
-            .map(|entry| disabled_entry(app, layout, occupied, entry, cx)),
-    );
+    let (socd_off, rs_off) = app.disabled_pairs();
+    match mode {
+        PairedMode::Socd => rows.extend(
+            socd_off
+                .into_iter()
+                .map(|pair| disabled_pair(app, layout, occupied, PairedEntry::Socd(pair), cx)),
+        ),
+        PairedMode::RapidSwitch => {
+            rows.extend(rs_off.into_iter().map(|pair| {
+                disabled_pair(app, layout, occupied, PairedEntry::RapidSwitch(pair), cx)
+            }));
+        }
+        PairedMode::Dks | PairedMode::ModTap | PairedMode::Toggle => rows.extend(
+            app.disabled_functions(mode)
+                .iter()
+                .map(|function| disabled_function(app, layout, occupied, function, cx)),
+        ),
+    }
     let is_empty = rows.is_empty();
     let line = cx.theme().border;
     v_flex()
@@ -463,21 +448,19 @@ fn enabled_switch(
     is_enabled: bool,
     is_blocked: bool,
     cx: &mut Context<AgnoPeriphApp>,
-) -> Option<MarkedSwitch> {
-    let [a, b] = entry.pair_keys()?;
-    Some(
-        MarkedSwitch::new(pair_element_id(pair_prefix(entry), a, b, "enabled"))
-            .accessibility_label(format!(
-                "Enable pair {} and {}",
-                layout.label(a),
-                layout.label(b)
-            ))
-            .checked(is_enabled)
-            .disabled(app.is_busy() || is_blocked)
-            .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                this.set_pair_enabled(entry, *checked, cx);
-            })),
-    )
+) -> MarkedSwitch {
+    let [a, b] = entry.pair_keys();
+    MarkedSwitch::new(pair_element_id(pair_prefix(entry), a, b, "enabled"))
+        .accessibility_label(format!(
+            "Enable pair {} and {}",
+            layout.label(a),
+            layout.label(b)
+        ))
+        .checked(is_enabled)
+        .disabled(app.is_busy() || is_blocked)
+        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+            this.set_pair_enabled(entry, *checked, cx);
+        }))
 }
 
 fn pair_prefix(entry: PairedEntry) -> &'static str {
@@ -488,20 +471,85 @@ fn pair_prefix(entry: PairedEntry) -> &'static str {
     }
 }
 
+/// The on/off switch and remove button of a DKS, Mod-tap or Toggle key.
+fn function_actions(
+    app: &AgnoPeriphApp,
+    layout: &KeyLayout,
+    function: &KeyFunction,
+    is_enabled: bool,
+    is_blocked: bool,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> Div {
+    let (id, key) = (function.mode().id(), function.key().value());
+    let (switched, removed) = (function.clone(), function.clone());
+    h_flex()
+        .gap(dp(4.))
+        .child(
+            MarkedSwitch::new(SharedString::from(format!("{id}-{key}-enabled")))
+                .accessibility_label(format!(
+                    "Enable {} on {}",
+                    function.mode().title(),
+                    layout.label(function.key())
+                ))
+                .checked(is_enabled)
+                .disabled(app.is_busy() || is_blocked)
+                .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                    this.set_function_enabled(switched.clone(), *checked, cx);
+                })),
+        )
+        .child(
+            Button::new(SharedString::from(format!("{id}-remove-{key}")))
+                .ghost()
+                .small()
+                .label("Remove")
+                .text_color(cx.theme().danger)
+                .disabled(app.is_busy())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.remove_function(&removed, is_enabled, cx);
+                })),
+        )
+}
+
+fn function_entry(
+    app: &AgnoPeriphApp,
+    layout: &KeyLayout,
+    function: &KeyFunction,
+    detail: String,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> AnyElement {
+    let actions = function_actions(app, layout, function, true, false, cx);
+    v_flex()
+        .child(entry_head(layout, function.key(), None, actions, cx))
+        .child(note(detail, cx))
+        .into_any_element()
+}
+
+/// Which of `keys` another function has taken since, as a note on a switched-off entry.
+fn taken_note(
+    layout: &KeyLayout,
+    occupied: &std::collections::BTreeMap<KeyIndex, &'static str>,
+    keys: &[KeyIndex],
+) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let owner = occupied.get(key)?;
+        Some(format!(
+            "Off. {} is now used by {}. Remove it there to turn this on.",
+            layout.label(*key),
+            PairedMode::title_of_owner(owner)
+        ))
+    })
+}
+
 /// A pair that is switched off: the keyboard doesn't hold it and its keys act on their own.
-fn disabled_entry(
+fn disabled_pair(
     app: &AgnoPeriphApp,
     layout: &KeyLayout,
     occupied: &std::collections::BTreeMap<KeyIndex, &'static str>,
     entry: PairedEntry,
     cx: &mut Context<AgnoPeriphApp>,
 ) -> AnyElement {
-    let Some([a, b]) = entry.pair_keys() else {
-        return Empty.into_any_element();
-    };
-    let taken = [a, b]
-        .into_iter()
-        .find_map(|key| occupied.get(&key).map(|owner| (key, *owner)));
+    let [a, b] = entry.pair_keys();
+    let taken = taken_note(layout, occupied, &[a, b]);
     let prefix = pair_prefix(entry);
     let remove = Button::new(pair_element_id(&format!("{prefix}-remove"), a, b, "x"))
         .ghost()
@@ -510,27 +558,32 @@ fn disabled_entry(
         .text_color(cx.theme().danger)
         .disabled(app.is_busy())
         .on_click(cx.listener(move |this, _, _, cx| this.remove_disabled_pair(entry, cx)));
+    let is_blocked = taken.is_some();
     let actions = h_flex()
         .gap(dp(4.))
-        .children(enabled_switch(
-            app,
-            layout,
-            entry,
-            false,
-            taken.is_some(),
-            cx,
-        ))
+        .child(enabled_switch(app, layout, entry, false, is_blocked, cx))
         .child(remove);
-    let detail = match taken {
-        Some((key, owner)) => format!(
-            "Off. {} is now used by {}. Remove it there to turn this pair on.",
-            layout.label(key),
-            PairedMode::title_of_owner(owner)
-        ),
-        None => "Off. Each key uses its own settings.".to_owned(),
-    };
+    let detail = taken.unwrap_or_else(|| "Off. Each key uses its own settings.".to_owned());
     v_flex()
         .child(entry_head(layout, a, Some(b), actions, cx))
+        .child(note(detail, cx).pt(dp(2.)))
+        .into_any_element()
+}
+
+/// A DKS, Mod-tap or Toggle key that is switched off and sends its own binding.
+fn disabled_function(
+    app: &AgnoPeriphApp,
+    layout: &KeyLayout,
+    occupied: &std::collections::BTreeMap<KeyIndex, &'static str>,
+    function: &KeyFunction,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> AnyElement {
+    let key = function.key();
+    let taken = taken_note(layout, occupied, &[key]);
+    let actions = function_actions(app, layout, function, false, taken.is_some(), cx);
+    let detail = taken.unwrap_or_else(|| "Off. The key uses its own binding.".to_owned());
+    v_flex()
+        .child(entry_head(layout, key, None, actions, cx))
         .child(note(detail, cx).pt(dp(2.)))
         .into_any_element()
 }
@@ -594,7 +647,7 @@ fn socd_entry(
     );
     let actions = h_flex()
         .gap(dp(4.))
-        .children(enabled_switch(
+        .child(enabled_switch(
             app,
             layout,
             PairedEntry::Socd(pair),
@@ -672,7 +725,7 @@ fn rs_entry(
     );
     let actions = h_flex()
         .gap(dp(4.))
-        .children(enabled_switch(
+        .child(enabled_switch(
             app,
             layout,
             PairedEntry::RapidSwitch(pair),
@@ -726,31 +779,33 @@ fn dks_entry(
     cx: &mut Context<AgnoPeriphApp>,
 ) -> AnyElement {
     let slot = binding.key;
-    let bound_key = app
-        .selected_device()
-        .and_then(|d| d.keymap.as_ref())
-        .and_then(|km| km.snapshot.layers.first())
-        .and_then(|layer| {
-            let code_id = DKS_KEY_ID_BASE + u8::try_from(slot.value()).ok()?;
-            let at = layer
-                .iter()
-                .position(|c| c.class == DKS_KEY_CLASS && c.id == code_id)?;
-            Some(KeyIndex::new(u16::try_from(at).ok()?))
-        });
-    let remove = remove_button(
-        app,
-        SharedString::from(format!("dks-remove-{}", slot.value())),
-        PairedEntry::Dks(slot),
-        cx,
-    );
-    let head = match bound_key {
-        Some(key) => entry_head(layout, key, None, remove, cx),
-        None => h_flex()
+    let bound_key = app.selected_device().and_then(|d| dks_key(d, slot));
+    let head = if let Some(key) = bound_key {
+        let function = KeyFunction::Dks {
+            key,
+            binding: binding.clone(),
+        };
+        let actions = function_actions(app, layout, &function, true, false, cx);
+        entry_head(layout, key, None, actions, cx)
+    } else {
+        let remove = Button::new(SharedString::from(format!(
+            "dks-remove-slot-{}",
+            slot.value()
+        )))
+        .ghost()
+        .small()
+        .label("Remove")
+        .text_color(cx.theme().danger)
+        .disabled(app.is_busy())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.apply_change(SettingChange::ClearDks { slot }, cx);
+        }));
+        h_flex()
             .gap_2()
             .py(dp(6.))
             .child(div().flex_1().child(format!("Slot {}", slot.value() + 1)))
             .child(remove)
-            .into_any_element(),
+            .into_any_element()
     };
     let theme = cx.theme();
     let (muted, line) = (theme.muted_foreground, theme.border);

@@ -1333,6 +1333,61 @@ fn a_disabled_pair_keeps_its_settings_and_frees_its_keys(cx: &mut TestAppContext
     assert!(!exists(cx, handle, id("enabled")));
 }
 
+fn base_code(cx: &mut TestAppContext, app: &Entity<AgnoPeriphApp>, key: u16) -> KeyCode {
+    keyboard_snapshot(cx, app).keymap.unwrap().snapshot.layers[0][usize::from(key)]
+}
+
+#[gpui_kit::test]
+fn single_key_functions_can_be_disabled_and_give_the_key_back(cx: &mut TestAppContext) {
+    let (handle, app) = open_app(cx, MockPeripheralService::new());
+    click(cx, handle, device_element_id(&keyboard()));
+    click(cx, handle, "dry-run");
+    click(cx, handle, "ok");
+
+    // The key comes back with the user's own remap, not with the factory binding.
+    open_tab(cx, handle, &app, KeyboardTab::Keybinds);
+    click(cx, handle, ("keymap-key", u64::from(KEY_Q)));
+    click(cx, handle, ("hid-key", 0x1Au64));
+    assert_eq!(base_code(cx, &app, KEY_Q), KeyCode::standard(0x1A));
+    open_tab(cx, handle, &app, KeyboardTab::Triggers);
+
+    for (mode, id) in [
+        ("paired-mode-mt", "mt"),
+        ("paired-mode-tgl", "tgl"),
+        ("paired-mode-dks", "dks"),
+    ] {
+        let own = base_code(cx, &app, KEY_Q);
+        let switch = ElementId::Name(format!("{id}-{KEY_Q}-enabled").into());
+        let remove = ElementId::Name(format!("{id}-remove-{KEY_Q}").into());
+        pick_paired_type(cx, handle, mode);
+        click(cx, handle, "paired-pick-first");
+        click(cx, handle, key_id(KEY_Q));
+        click(cx, handle, "paired-add");
+        let bound = base_code(cx, &app, KEY_Q);
+        assert_ne!(bound, own, "{id} takes the key");
+
+        click(cx, handle, switch.clone());
+        assert_eq!(base_code(cx, &app, KEY_Q), own, "{id} gives the key back");
+        assert!(exists(cx, handle, switch.clone()), "{id} stays listed");
+
+        click(cx, handle, switch.clone());
+        assert_eq!(base_code(cx, &app, KEY_Q), bound, "{id} is back on");
+
+        // Another preset has the plain key; coming back restores the function.
+        for _ in 0..3 {
+            click(cx, handle, ("preset", 1u64));
+            assert_eq!(base_code(cx, &app, KEY_Q), own, "{id} left with its preset");
+            click(cx, handle, ("preset", 0u64));
+            assert_eq!(base_code(cx, &app, KEY_Q), bound, "{id} returned");
+        }
+
+        click(cx, handle, remove);
+        assert_eq!(base_code(cx, &app, KEY_Q), own, "{id} removed");
+        assert!(!exists(cx, handle, switch));
+        cx.update(|cx| assert_eq!(app.read(cx).banner(), None));
+    }
+}
+
 #[gpui_kit::test]
 fn workspace_scrolls_at_the_default_window_size(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);

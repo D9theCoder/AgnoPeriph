@@ -518,6 +518,16 @@ fn capture_trigger_states() {
         save(&mut cx, handle, &format!("triggers-pair-off-{suffix}"));
         click(&mut cx, handle, "socd-49-51-enabled");
         click(&mut cx, handle, "paired-type");
+        click(&mut cx, handle, "paired-mode-mt");
+        for key in [33u64, 35] {
+            click(&mut cx, handle, "paired-pick-first");
+            click(&mut cx, handle, ("key", key));
+            click(&mut cx, handle, "paired-add");
+        }
+        click(&mut cx, handle, "mt-35-enabled");
+        save(&mut cx, handle, &format!("triggers-mt-{suffix}"));
+        click(&mut cx, handle, "mt-33-enabled");
+        click(&mut cx, handle, "paired-type");
         click(&mut cx, handle, "paired-mode-dks");
         click(&mut cx, handle, "paired-pick-first");
         click(&mut cx, handle, ("key", 33u64));

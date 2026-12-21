@@ -9,8 +9,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use agnoperiph_core::{
-    DeviceId, DksBinding, KeyHallEffectConfig, KeyboardConfigSnapshot, ModTapBinding, ProfileSlot,
-    RapidSwitchPair, RgbZoneState, SocdPair, ToggleKeyBinding, TravelHundredthsMm,
+    DeviceId, DksBinding, KeyCode, KeyHallEffectConfig, KeyIndex, KeyboardConfigSnapshot,
+    ModTapBinding, ProfileSlot, RapidSwitchPair, RgbZoneState, SocdPair, ToggleKeyBinding,
+    TravelHundredthsMm,
 };
 use agnoperiph_winsys::foreground::foreground_window;
 use agnoperiph_winsys::processes::ProcessNames;
@@ -131,6 +132,8 @@ pub struct SavedKeyboardPreset {
     pub socd_pairs: Vec<SocdPair>,
     pub rapid_switch_pairs: Vec<RapidSwitchPair>,
     pub dks_bindings: Vec<DksBinding>,
+    /// The key bound to each DKS slot. Presets saved by older builds have none.
+    pub dks_keys: BTreeMap<u16, KeyIndex>,
     pub mod_tap_bindings: Vec<ModTapBinding>,
     pub toggle_bindings: Vec<ToggleKeyBinding>,
     pub rgb_zones: Vec<RgbZoneState>,
@@ -155,7 +158,20 @@ impl SavedKeyboardPreset {
     }
 }
 
-/// What one profile slot remembers about its RS and SOCD pairs beyond what the keyboard stores.
+/// A single-key function with everything needed to write it to the keyboard again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum KeyFunction {
+    /// `binding.key` is the DKS slot; `key` is the key that triggers it.
+    Dks {
+        key: KeyIndex,
+        binding: DksBinding,
+    },
+    ModTap(ModTapBinding),
+    Toggle(ToggleKeyBinding),
+}
+
+/// What one profile slot remembers about its paired keys beyond what the keyboard stores.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -163,6 +179,8 @@ pub struct PairStore {
     /// Pairs switched off by the user. The keyboard only holds active pairs, so these live here.
     pub disabled_socd: Vec<SocdPair>,
     pub disabled_rapid_switch: Vec<RapidSwitchPair>,
+    /// Single-key functions switched off by the user.
+    pub disabled_functions: Vec<KeyFunction>,
     /// The keys' own settings from just before their pair was activated.
     pub key_settings: Vec<KeyHallEffectConfig>,
 }
@@ -233,6 +251,9 @@ pub struct AppConfig {
     pub software_profiles: BTreeMap<String, DeviceSoftwareProfiles>,
     /// Disabled pairs and their keys' settings: `device_id -> slot -> store`.
     pub pair_stores: BTreeMap<String, BTreeMap<u8, PairStore>>,
+    /// What keys sent before a DKS, Mod-tap or Toggle function took them: `device_id -> key`.
+    /// Not per slot, because presets share the keymap.
+    pub replaced_key_codes: BTreeMap<String, BTreeMap<u16, KeyCode>>,
     /// Automatic game-triggered cross-brand profiles.
     pub game_profiles: Vec<GameProfile>,
     /// Fallback per-device profile slots restored when no configured game is running.
@@ -337,6 +358,7 @@ impl Default for AppConfig {
             preset_names: BTreeMap::new(),
             software_profiles: BTreeMap::new(),
             pair_stores: BTreeMap::new(),
+            replaced_key_codes: BTreeMap::new(),
             game_profiles: Vec::new(),
             default_targets: BTreeMap::new(),
             close_to_tray: true,

@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use agnoperiph_core::{
-    CoreError, DeviceId, ExportedProfile, KeyIndex, ProfileSlot, RapidTriggerConfig,
-    TravelHundredthsMm,
+    CoreError, DeviceId, DksBinding, ExportedProfile, KeyCode, KeyIndex, ProfileSlot,
+    RapidTriggerConfig, TravelHundredthsMm,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -27,7 +27,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{AfterApply, AgnoPeriphApp, WriteJob};
-use crate::backend::{ActuationTarget, ApplyError, DeviceSnapshot, SettingChange};
+use crate::backend::{
+    ActuationTarget, ApplyError, DKS_KEY_CLASS, DKS_KEY_ID_BASE, DeviceSnapshot, SettingChange,
+    TAP_DANCE_READ, dks_key,
+};
 use crate::design::dp;
 use crate::draft::EditKey;
 use crate::game_profiles::SavedKeyboardPreset;
@@ -44,8 +47,24 @@ use crate::widgets::{segment, segmented};
 pub(crate) fn preset_changes_for(
     preset: &SavedKeyboardPreset,
     current: &DeviceSnapshot,
+    own_code: impl Fn(KeyIndex) -> Option<KeyCode>,
 ) -> Vec<SettingChange> {
     let mut changes = Vec::new();
+    // A key left pointing to a cleared slot would send nothing.
+    let free_key = |changes: &mut Vec<SettingChange>, key: KeyIndex| {
+        if let Some(code) = own_code(key) {
+            changes.push(SettingChange::KeyBinding {
+                layer: 0,
+                key,
+                code,
+            });
+        }
+    };
+    let keeps_dks = |binding: &DksBinding| {
+        let saved = preset.dks_keys.get(&binding.key.value()).copied();
+        preset.dks_bindings.contains(binding)
+            && (saved.is_none() || saved == dks_key(current, binding.key))
+    };
 
     if let Some(he) = &current.hall_effect {
         let cur = &he.snapshot;
@@ -65,12 +84,16 @@ pub(crate) fn preset_changes_for(
             cleared_rs = true;
         }
         for existing in &cur.dks_bindings {
-            if !preset.dks_bindings.contains(existing) {
+            if !keeps_dks(existing) {
+                if let Some(key) = dks_key(current, existing.key) {
+                    free_key(&mut changes, key);
+                }
                 changes.push(SettingChange::ClearDks { slot: existing.key });
             }
         }
         for existing in &cur.mod_tap_bindings {
             if !preset.mod_tap_bindings.contains(existing) {
+                free_key(&mut changes, existing.key);
                 changes.push(SettingChange::ClearModTap {
                     slot: existing.slot,
                     key: existing.key,
@@ -79,6 +102,7 @@ pub(crate) fn preset_changes_for(
         }
         for existing in &cur.toggle_bindings {
             if !preset.toggle_bindings.contains(existing) {
+                free_key(&mut changes, existing.key);
                 changes.push(SettingChange::ClearToggleKey {
                     slot: existing.slot,
                     key: existing.key,
@@ -153,8 +177,18 @@ pub(crate) fn preset_changes_for(
             ));
         }
         for target in &preset.dks_bindings {
-            if !cur.dks_bindings.contains(target) {
+            if !cur.dks_bindings.contains(target) || !keeps_dks(target) {
                 changes.push(SettingChange::Dks(target.clone()));
+                if let Some(&key) = preset.dks_keys.get(&target.key.value())
+                    && let Ok(slot) = u8::try_from(target.key.value())
+                    && current.keymap.is_some()
+                {
+                    changes.push(SettingChange::KeyBinding {
+                        layer: 0,
+                        key,
+                        code: KeyCode::new(DKS_KEY_CLASS, DKS_KEY_ID_BASE.saturating_add(slot)),
+                    });
+                }
             }
         }
         for target in &preset.mod_tap_bindings {
@@ -228,6 +262,12 @@ pub(crate) fn capture_preset(device: &DeviceSnapshot) -> SavedKeyboardPreset {
             .rapid_switch_pairs
             .clone_from(&he.snapshot.rapid_switch_pairs);
         preset.dks_bindings.clone_from(&he.snapshot.dks_bindings);
+        preset.dks_keys = he
+            .snapshot
+            .dks_bindings
+            .iter()
+            .filter_map(|b| Some((b.key.value(), dks_key(device, b.key)?)))
+            .collect();
         preset
             .mod_tap_bindings
             .clone_from(&he.snapshot.mod_tap_bindings);
@@ -242,6 +282,48 @@ pub(crate) fn capture_preset(device: &DeviceSnapshot) -> SavedKeyboardPreset {
         preset.keyboard_config = Some(kc.snapshot);
     }
     preset
+}
+
+/// DKS slots an RS7 has (`docs/protocols/atk-rs7.md`).
+const RS7_DKS_SLOTS: u16 = 20;
+
+/// Keeps what `saved` holds for each part of `device` that couldn't be read, so that one
+/// lost reply never empties that part of the preset.
+fn keep_unread(
+    preset: &mut SavedKeyboardPreset,
+    saved: &SavedKeyboardPreset,
+    device: &DeviceSnapshot,
+) {
+    if device.rgb.is_none() {
+        preset.rgb_zones.clone_from(&saved.rgb_zones);
+    }
+    if device.keyboard_config.is_none() {
+        preset.keyboard_config = saved.keyboard_config;
+    }
+    if device.keymap.is_none() {
+        preset.dks_keys.clone_from(&saved.dks_keys);
+    }
+    let has_tap_dance = device.keymap.is_some()
+        && !device
+            .warnings
+            .iter()
+            .any(|w| w.capability == TAP_DANCE_READ);
+    if !has_tap_dance {
+        preset.mod_tap_bindings.clone_from(&saved.mod_tap_bindings);
+        preset.toggle_bindings.clone_from(&saved.toggle_bindings);
+    }
+}
+
+/// Fills in the keys of DKS slots in a preset saved before presets recorded them. Such a
+/// preset relied on the key staying bound across every preset.
+fn adopt_dks_keys(preset: &mut SavedKeyboardPreset, bound: &[(u16, KeyIndex)]) -> bool {
+    let before = preset.dks_keys.len();
+    for (slot, key) in bound {
+        if preset.dks_bindings.iter().any(|b| b.key.value() == *slot) {
+            preset.dks_keys.entry(*slot).or_insert(*key);
+        }
+    }
+    preset.dks_keys.len() != before
 }
 
 impl AgnoPeriphApp {
@@ -464,9 +546,10 @@ impl AgnoPeriphApp {
             .iter()
             .find(|s| s.slot == slot)
             .map_or_default(|s| s.saved.clone());
-        job.changes = self
-            .device(&job.device)
-            .map_or_else(Vec::new, |current| preset_changes_for(&preset, current));
+        job.changes = self.device(&job.device).map_or_else(Vec::new, |current| {
+            preset_changes_for(&preset, current, |key| self.own_key_code(current, key))
+        });
+        self.remember_key_codes(&job);
         if job.changes.is_empty() {
             self.finish_job(&job.device, &job.origin, (None, None), cx);
         } else {
@@ -492,13 +575,32 @@ impl AgnoPeriphApp {
         {
             return;
         }
-        let preset = capture_preset(snapshot);
+        let mut preset = capture_preset(snapshot);
+        if let Some(saved) = self
+            .config
+            .software_profiles
+            .get(device.as_str())
+            .and_then(|p| p.slots.iter().find(|s| s.slot == p.active_slot))
+        {
+            keep_unread(&mut preset, &saved.saved, snapshot);
+        }
+        let bound_keys: Vec<(u16, KeyIndex)> = (0..RS7_DKS_SLOTS)
+            .filter_map(|slot| Some((slot, dks_key(snapshot, KeyIndex::new(slot))?)))
+            .collect();
         let profiles = self.config.ensure_software_profiles(device);
         let active = profiles.active_slot;
-        if let Some(entry) = profiles.slots.iter_mut().find(|s| s.slot == active)
-            && entry.saved != preset
-        {
-            entry.saved = preset;
+        let mut is_changed = false;
+        for entry in &mut profiles.slots {
+            if entry.slot == active {
+                if entry.saved != preset {
+                    entry.saved.clone_from(&preset);
+                    is_changed = true;
+                }
+                continue;
+            }
+            is_changed |= adopt_dks_keys(&mut entry.saved, &bound_keys);
+        }
+        if is_changed {
             self.save_config();
         }
     }
@@ -887,13 +989,14 @@ fn render_import_dialog(
 
 #[cfg(test)]
 mod tests {
-    use agnoperiph_core::{KeyIndex, RapidTriggerConfig, TravelHundredthsMm};
+    use agnoperiph_core::{DksBinding, KeyIndex, RapidTriggerConfig, TravelHundredthsMm};
 
-    use super::{capture_preset, preset_changes_for};
+    use super::{adopt_dks_keys, capture_preset, keep_unread, preset_changes_for};
     use crate::backend::{
         ActuationTarget, DeviceSnapshot, MOCK_KEYBOARD_ID, MockPeripheralService,
         PeripheralService, SettingChange,
     };
+    use crate::game_profiles::SavedKeyboardPreset;
 
     const KEY_Q: u16 = 2 * 16 + 1;
     const KEY_E: u16 = 2 * 16 + 3;
@@ -913,6 +1016,36 @@ mod tests {
     }
 
     #[test]
+    fn parts_that_could_not_be_read_stay_in_the_preset() {
+        let complete = mock_keyboard();
+        let saved = capture_preset(&complete);
+        let mut partial = complete;
+        partial.rgb = None;
+        partial.keyboard_config = None;
+        partial.keymap = None;
+
+        let mut preset = capture_preset(&partial);
+        assert_ne!(preset, saved);
+        keep_unread(&mut preset, &saved, &partial);
+
+        assert_eq!(preset, saved);
+    }
+
+    #[test]
+    fn presets_from_older_versions_learn_their_dks_keys() {
+        let binding = DksBinding::new(KeyIndex::new(2), [None; 4]);
+        let mut preset = SavedKeyboardPreset {
+            dks_bindings: vec![binding],
+            ..SavedKeyboardPreset::default()
+        };
+        let bound = [(1, KeyIndex::new(30)), (2, KeyIndex::new(33))];
+
+        assert!(adopt_dks_keys(&mut preset, &bound));
+        assert_eq!(preset.dks_keys, [(2, KeyIndex::new(33))].into());
+        assert!(!adopt_dks_keys(&mut preset, &[(2, KeyIndex::new(40))]));
+    }
+
+    #[test]
     fn keys_that_share_a_value_are_written_as_one_batch() {
         let current = mock_keyboard();
         let rapid = RapidTriggerConfig::new(true, false, travel(10), travel(10));
@@ -927,7 +1060,7 @@ mod tests {
             }
         }
 
-        let changes = preset_changes_for(&preset, &current);
+        let changes = preset_changes_for(&preset, &current, |_| None);
 
         assert_eq!(
             changes,

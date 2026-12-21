@@ -299,7 +299,12 @@ impl LayerView<'_> {
 /// The code a key's printed legend names, offered as its default on the base layer. Other
 /// layers have no known default: which layer a transparent key falls back to depends on the
 /// keyboard.
-fn default_code(layer: u8, layout: &KeyLayout, key: KeyIndex, is_printed: bool) -> Option<KeyCode> {
+pub(crate) fn default_code(
+    layer: u8,
+    layout: &KeyLayout,
+    key: KeyIndex,
+    is_printed: bool,
+) -> Option<KeyCode> {
     if layer > 0 || !is_printed {
         return None;
     }

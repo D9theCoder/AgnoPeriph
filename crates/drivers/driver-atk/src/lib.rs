@@ -53,6 +53,9 @@ use crate::protocol::{
     req_travel_buffer_set, unwrap_rx, wrap_tx,
 };
 
+/// Macro memory assumed until the keyboard has reported its own.
+const RS7_MACRO_BUFFER_BYTES: u16 = 512;
+
 const READ_TIMEOUT: Duration = Duration::from_millis(800);
 /// Maximum unrelated/unsolicited input reports skipped while waiting for one ATK RS7 reply.
 pub const RS7_MAX_READ_ATTEMPTS: usize = 64;
@@ -373,6 +376,8 @@ pub struct AtkRs7Device<T: HidTransport> {
     rs_slots: Option<Vec<u8>>,
     /// Hardware slots occupied by other non-SOCD/non-RS modes (e.g. OKS) that must never be overwritten.
     reserved_rs_slots: Vec<u8>,
+    /// Macro memory the keyboard reported on the last read.
+    macro_buffer_bytes: Option<u16>,
     /// Last read `rgbArea` byte from feature flags so writes preserve it.
     rgb_area: u8,
     /// Rotating 4-key chunk cursor for interleaved high-rate live travel polling.
@@ -452,6 +457,7 @@ impl<T: HidTransport> AtkRs7Device<T> {
             socd_slots: None,
             rs_slots: None,
             reserved_rs_slots: Vec::new(),
+            macro_buffer_bytes: None,
             rgb_area: 0,
             live_scan_chunk: 0,
             write_window: default_write_window(),
@@ -861,9 +867,9 @@ impl<T: HidTransport> HallEffectKeyboard for AtkRs7Device<T> {
         // 5. Read active DKS bindings across hardware slots (0..20)
         let mut dks_bindings = Vec::new();
         for slot in 0..RS7_MAX_DKS_SLOTS {
-            if let Ok(resp) = self.exchange(req_dks_get(slot), false)
-                && let Some(binding) = decode_dks_slot(slot, &resp)
-            {
+            // A lost reply must not read as an empty slot, or a preset saved from it loses the key.
+            let resp = self.exchange(req_dks_get(slot), false)?;
+            if let Some(binding) = decode_dks_slot(slot, &resp) {
                 dks_bindings.push(binding);
             }
         }
@@ -1232,6 +1238,38 @@ impl<T: HidTransport> HallEffectKeyboard for AtkRs7Device<T> {
         Ok(())
     }
 
+    fn read_tap_dance_bindings(
+        &mut self,
+        base_layer: &[KeyCode],
+    ) -> CoreResult<(Vec<ModTapBinding>, Vec<ToggleKeyBinding>)> {
+        let (mut mod_taps, mut toggles) = (Vec::new(), Vec::new());
+        for (key, code) in (0u16..).zip(base_layer) {
+            if code.class != key_class::TAP_DANCE || code.id >= RS7_MAX_MT_SLOTS + RS7_MAX_TGL_SLOTS
+            {
+                continue;
+            }
+            let key = KeyIndex::new(key);
+            let entry = read_tap_dance_slot(self, code.id)?;
+            if let Some(slot) = code.id.checked_sub(RS7_MAX_MT_SLOTS) {
+                toggles.push(ToggleKeyBinding::new(
+                    slot,
+                    key,
+                    entry.tap,
+                    entry.hold_delay_ms,
+                ));
+            } else {
+                mod_taps.push(ModTapBinding::new(
+                    code.id,
+                    key,
+                    entry.tap,
+                    entry.hold,
+                    entry.hold_delay_ms,
+                ));
+            }
+        }
+        Ok((mod_taps, toggles))
+    }
+
     fn start_calibration(&mut self) -> CoreResult<()> {
         self.exchange(req_calibration_start(), true)?;
         Ok(())
@@ -1427,14 +1465,25 @@ impl<T: HidTransport> KeymapController for AtkRs7Device<T> {
     }
 }
 
+impl<T: HidTransport> AtkRs7Device<T> {
+    fn read_macro_buffer_bytes(&mut self) -> CoreResult<u16> {
+        let resp = self.exchange(req_macro_buffer_size_get(), false)?;
+        let reported = u16::from_be_bytes([resp[1], resp[2]]);
+        self.macro_buffer_bytes = (reported > 0).then_some(reported);
+        Ok(reported)
+    }
+}
+
 impl<T: HidTransport> MacroController for AtkRs7Device<T> {
     fn macro_capabilities(&self) -> MacroCapabilities {
-        MacroCapabilities::new(RS7_MAX_MACRO_SLOTS, 512)
+        MacroCapabilities::new(
+            RS7_MAX_MACRO_SLOTS,
+            self.macro_buffer_bytes.unwrap_or(RS7_MACRO_BUFFER_BYTES),
+        )
     }
 
     fn read_macros(&mut self) -> CoreResult<Vec<MacroSlot>> {
-        let sz_resp = self.exchange(req_macro_buffer_size_get(), false)?;
-        let total_size = usize::from(u16::from_be_bytes([sz_resp[1], sz_resp[2]])).min(2048);
+        let total_size = usize::from(self.read_macro_buffer_bytes()?).min(2048);
         let mut raw = Vec::with_capacity(total_size);
         let mut offset = 0usize;
         while offset < total_size {
@@ -1458,6 +1507,17 @@ impl<T: HidTransport> MacroController for AtkRs7Device<T> {
 
     fn write_macros(&mut self, macros: &[MacroSlot]) -> CoreResult<()> {
         let encoded = encode_macros(macros);
+        if self.macro_buffer_bytes.is_none() {
+            self.read_macro_buffer_bytes()?;
+        }
+        let limit = self.macro_buffer_bytes.unwrap_or(RS7_MACRO_BUFFER_BYTES);
+        if encoded.len() > usize::from(limit) {
+            return Err(CoreError::OutOfRange {
+                field: "macro_memory",
+                actual: format!("{} bytes", encoded.len()),
+                expected: format!("at most {limit} bytes for all macros"),
+            });
+        }
         for (ix, chunk) in encoded.chunks(28).enumerate() {
             let offset = u16::try_from(ix * 28).unwrap_or(0);
             self.exchange(req_macro_buffer_set(offset, chunk), true)?;
@@ -1562,7 +1622,7 @@ pub fn read_tap_dance_slot<T: HidTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agnoperiph_core::{RgbColor, SocdMode};
+    use agnoperiph_core::{MacroActionKind, MacroStep, RgbColor, SocdMode};
     use agnoperiph_transport::{
         HidDeviceDescriptor, MemoryPacketSink, MockHidTransport, PacketOutcome, PacketValidator,
         ReportKind,
@@ -2413,6 +2473,68 @@ mod tests {
                 .is_err()
         );
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tap_dance_bindings_are_read_only_for_the_keys_that_use_them() {
+        let mut mock = MockHidTransport::new(rs7_descriptor());
+        push_open_replies(&mut mock, true);
+        let mut base_layer = vec![KeyCode::standard(0x04); usize::from(RS7_KEY_COUNT)];
+        base_layer[33] = KeyCode::new(key_class::TAP_DANCE, 3);
+        base_layer[48] = KeyCode::new(key_class::TAP_DANCE, RS7_MAX_MT_SLOTS + 1);
+        mock.push_input_response(req_tap_dance_set(3, (0, 0x04), (0, 0xE1), 180).to_vec());
+        mock.push_input_response(
+            req_tap_dance_set(RS7_MAX_MT_SLOTS + 1, (0, 0x2C), (0, 0), 210).to_vec(),
+        );
+
+        let mut dev = AtkRs7Device::open(mock, false, None).unwrap();
+        let (mod_taps, toggles) = dev.read_tap_dance_bindings(&base_layer).unwrap();
+
+        assert_eq!(
+            mod_taps,
+            [ModTapBinding::new(
+                3,
+                KeyIndex::new(33),
+                (0, 0x04),
+                (0, 0xE1),
+                180
+            )]
+        );
+        assert_eq!(
+            toggles,
+            [ToggleKeyBinding::new(1, KeyIndex::new(48), (0, 0x2C), 210)]
+        );
+    }
+
+    #[test]
+    fn macros_past_the_keyboards_memory_are_refused_before_any_write() {
+        let mut size = req_macro_buffer_size_get().to_vec();
+        size[1..3].copy_from_slice(&512u16.to_be_bytes());
+        let (mut dev, events) = ordered_rs7(vec![size]);
+        let steps = vec![MacroStep::new(MacroActionKind::KeyTap, 0x04, 10); 100];
+
+        let err = dev
+            .write_macros(&[MacroSlot::new(0, "M1", steps)])
+            .unwrap_err();
+
+        assert!(matches!(err, CoreError::OutOfRange { .. }), "{err:?}");
+        assert_eq!(dev.macro_capabilities().max_buffer_bytes, 512);
+        let sent = events.lock().unwrap().matches('W').count();
+        assert_eq!(sent, 1, "only the size query is sent");
+    }
+
+    #[test]
+    fn a_macro_step_without_a_key_does_not_shift_later_macros() {
+        let tap = |usage| MacroStep::new(MacroActionKind::KeyTap, usage, 0);
+        let slots = [
+            MacroSlot::new(0, "M1", vec![tap(0x04), tap(0)]),
+            MacroSlot::new(1, "M2", vec![tap(0x05)]),
+        ];
+
+        let decoded = decode_macros(&encode_macros(&slots));
+
+        assert_eq!(decoded[0].steps, [tap(0x04)]);
+        assert_eq!(decoded[1].steps, [tap(0x05)]);
     }
 
     #[test]

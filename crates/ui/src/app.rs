@@ -1340,6 +1340,7 @@ impl AgnoPeriphApp {
     /// Queues a write job. A device's jobs run strictly one after another.
     pub(crate) fn enqueue(&mut self, job: WriteJob, cx: &mut Context<Self>) {
         self.forget_rewritten_key_settings(&job);
+        self.remember_key_codes(&job);
         self.queue.push_back(job);
         self.pump_queue(cx);
         cx.notify();

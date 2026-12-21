@@ -932,6 +932,10 @@ pub fn encode_macros(macros: &[MacroSlot]) -> Vec<u8> {
     for slot_ix in 0..usize::from(RS7_MAX_MACRO_SLOTS) {
         if let Some(slot) = macros.iter().find(|m| usize::from(m.index) == slot_ix) {
             for step in &slot.steps {
+                // A zero byte ends the macro, which would shift every later one by a slot.
+                if step.hid_keycode == 0 {
+                    continue;
+                }
                 let op = match step.kind {
                     MacroActionKind::KeyTap => macro_wire::SS_TAP_CODE,
                     MacroActionKind::KeyDown => macro_wire::SS_DOWN_CODE,

@@ -601,6 +601,8 @@ fn render_editor(
     caps: MacroCapabilities,
     cx: &mut Context<AgnoPeriphApp>,
 ) -> AnyElement {
+    let is_over_memory = macro_bytes_used(&device.info, &app.macro_slots())
+        .is_some_and(|used| used > usize::from(caps.max_buffer_bytes));
     let busy = app.is_busy() || app.is_loading();
     let index = slot.index;
     let count = slot.steps.len();
@@ -718,7 +720,7 @@ fn render_editor(
                 .primary()
                 .small()
                 .label("Save macros")
-                .disabled(busy || !has_draft)
+                .disabled(busy || !has_draft || is_over_memory)
                 .on_click(cx.listener(|this, _, _, cx| this.save_macros(cx))),
         );
 

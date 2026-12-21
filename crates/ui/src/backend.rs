@@ -705,6 +705,43 @@ pub fn occupied_advanced_keys(
     map
 }
 
+/// Key-class `0x7E` ids `5..=24` bind a key to DKS slot `0..=19` (`docs/protocols/atk-rs7.md`).
+pub(crate) const DKS_KEY_CLASS: u8 = 0x7E;
+pub(crate) const DKS_KEY_ID_BASE: u8 = 5;
+/// Key-class `0x57` ids `0..=19` bind a key to a Mod-tap slot, `20..=39` to a Toggle slot.
+pub(crate) const TAP_DANCE_KEY_CLASS: u8 = 0x57;
+pub(crate) const TOGGLE_KEY_ID_BASE: u8 = 20;
+/// Names a failed read of the Mod-tap and Toggle slots in [`DeviceSnapshot::warnings`].
+pub(crate) const TAP_DANCE_READ: &str = "Mod-tap and Toggle";
+
+/// Whether `code` hands its key to a DKS, Mod-tap or Toggle slot.
+pub(crate) fn is_key_function_code(code: KeyCode) -> bool {
+    code.class == TAP_DANCE_KEY_CLASS
+        || (code.class == DKS_KEY_CLASS
+            && (DKS_KEY_ID_BASE..DKS_KEY_ID_BASE + 20).contains(&code.id))
+}
+
+/// The key bound to a DKS slot on the base layer.
+pub(crate) fn dks_key(snapshot: &DeviceSnapshot, slot: KeyIndex) -> Option<KeyIndex> {
+    let id = DKS_KEY_ID_BASE.checked_add(u8::try_from(slot.value()).ok()?)?;
+    let layer = snapshot.keymap.as_ref()?.snapshot.layers.first()?;
+    let at = layer
+        .iter()
+        .position(|code| *code == KeyCode::new(DKS_KEY_CLASS, id))?;
+    Some(KeyIndex::new(u16::try_from(at).ok()?))
+}
+
+fn set_base_code(snapshot: &mut DeviceSnapshot, key: KeyIndex, code: KeyCode) {
+    if let Some(slot) = snapshot
+        .keymap
+        .as_mut()
+        .and_then(|km| km.snapshot.layers.first_mut())
+        .and_then(|layer| layer.get_mut(usize::from(key.value())))
+    {
+        *slot = code;
+    }
+}
+
 fn check_key_exclusive(
     snapshot: &DeviceSnapshot,
     key: KeyIndex,
@@ -1154,6 +1191,8 @@ pub fn apply_change_to_snapshot(snapshot: &mut DeviceSnapshot, change: &SettingC
                     .retain(|b| b.slot != binding.slot);
                 he.snapshot.mod_tap_bindings.push(*binding);
             }
+            let code = KeyCode::new(TAP_DANCE_KEY_CLASS, binding.slot);
+            set_base_code(snapshot, binding.key, code);
         }
         SettingChange::ClearModTap { slot, .. } => {
             if let Some(he) = snapshot.hall_effect.as_mut() {
@@ -1167,6 +1206,8 @@ pub fn apply_change_to_snapshot(snapshot: &mut DeviceSnapshot, change: &SettingC
                     .retain(|b| b.slot != binding.slot);
                 he.snapshot.toggle_bindings.push(*binding);
             }
+            let code = KeyCode::new(TAP_DANCE_KEY_CLASS, TOGGLE_KEY_ID_BASE + binding.slot);
+            set_base_code(snapshot, binding.key, code);
         }
         SettingChange::ClearToggleKey { slot, .. } => {
             if let Some(he) = snapshot.hall_effect.as_mut() {
@@ -1180,9 +1221,22 @@ pub fn apply_change_to_snapshot(snapshot: &mut DeviceSnapshot, change: &SettingC
             {
                 *slot = *code;
             }
+            // A key that no longer points to its slot has left the function.
+            if *layer == 0
+                && code.class != TAP_DANCE_KEY_CLASS
+                && let Some(he) = snapshot.hall_effect.as_mut()
+            {
+                he.snapshot.mod_tap_bindings.retain(|b| b.key != *key);
+                he.snapshot.toggle_bindings.retain(|b| b.key != *key);
+            }
         }
-        SettingChange::ResetKeymap
-        | SettingChange::StartCalibration
+        SettingChange::ResetKeymap => {
+            if let Some(he) = snapshot.hall_effect.as_mut() {
+                he.snapshot.mod_tap_bindings.clear();
+                he.snapshot.toggle_bindings.clear();
+            }
+        }
+        SettingChange::StartCalibration
         | SettingChange::FinishCalibration
         | SettingChange::PollCalibrationProgress => {}
         SettingChange::Macros(slots) => {
@@ -1253,7 +1307,7 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
             .map_err(|err| record("Pointer", err))
             .ok()
     });
-    let hall_effect = peripheral.as_hall_effect_mut().and_then(|he| {
+    let mut hall_effect = peripheral.as_hall_effect_mut().and_then(|he| {
         let capabilities = he.hall_effect_capabilities();
         he.read_hall_effect_state()
             .map(|snapshot| HallEffectState {
@@ -1293,11 +1347,23 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
             .map_err(|err| record("Keymap", err))
             .ok()
     });
+    if let (Some(state), Some(base_layer), Some(he)) = (
+        hall_effect.as_mut(),
+        keymap.as_ref().and_then(|km| km.snapshot.layers.first()),
+        peripheral.as_hall_effect_mut(),
+    ) {
+        match he.read_tap_dance_bindings(base_layer) {
+            Ok((mod_taps, toggles)) => {
+                state.snapshot.mod_tap_bindings = mod_taps;
+                state.snapshot.toggle_bindings = toggles;
+            }
+            Err(err) => record(TAP_DANCE_READ, err),
+        }
+    }
     let macros = peripheral.as_macros_mut().and_then(|mac| {
-        let capabilities = mac.macro_capabilities();
         mac.read_macros()
             .map(|slots| MacroState {
-                capabilities,
+                capabilities: mac.macro_capabilities(),
                 slots,
             })
             .map_err(|err| record("Macros", err))
@@ -2025,14 +2091,13 @@ fn read_onboard_state(
     }
 
     // Macros may be stored per profile, and a pointer write no longer reads them back.
-    if let Some(macros) = peripheral.as_macros_mut() {
-        let capabilities = macros.macro_capabilities();
-        if let Some(slots) = unless_stale(macros.read_macros())? {
-            next.macros = Some(MacroState {
-                capabilities,
-                slots,
-            });
-        }
+    if let Some(macros) = peripheral.as_macros_mut()
+        && let Some(slots) = unless_stale(macros.read_macros())?
+    {
+        next.macros = Some(MacroState {
+            capabilities: macros.macro_capabilities(),
+            slots,
+        });
     }
     Ok(())
 }

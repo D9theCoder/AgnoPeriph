@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::keyboard::KeyCode;
 
 /// Key travel distance in hundredths of a millimeter (fixed-point).
 ///
@@ -712,6 +713,17 @@ pub trait HallEffectKeyboard: Send + Sync {
     fn clear_toggle_binding(&mut self, slot: u8, key: KeyIndex) -> CoreResult<()> {
         let _ = (slot, key);
         Err(CoreError::UnsupportedCapability("toggle_key"))
+    }
+
+    /// Reads the Hold/Click and Toggle Switch bindings that the keys of `base_layer` point to.
+    ///
+    /// Separate from [`Self::read_hall_effect_state`] because only the keymap names the keys.
+    fn read_tap_dance_bindings(
+        &mut self,
+        base_layer: &[KeyCode],
+    ) -> CoreResult<(Vec<ModTapBinding>, Vec<ToggleKeyBinding>)> {
+        let _ = base_layer;
+        Ok((Vec::new(), Vec::new()))
     }
 
     /// Enters interactive magnetic sensor calibration mode.

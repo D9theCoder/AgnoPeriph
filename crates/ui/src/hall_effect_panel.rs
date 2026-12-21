@@ -22,11 +22,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{AgnoPeriphApp, DraftScope, JobOrigin, WriteJob, mm};
-use crate::backend::{ActuationTarget, DeviceSnapshot, HallEffectState, SettingChange};
+use crate::backend::{
+    ActuationTarget, DKS_KEY_CLASS, DKS_KEY_ID_BASE, DeviceSnapshot, HallEffectState,
+    SettingChange, TAP_DANCE_KEY_CLASS, TOGGLE_KEY_ID_BASE, dks_key, is_key_function_code,
+};
 use crate::controls::{SliderRole, sync_slider, to_units};
 use crate::design::{dp, tokens};
 use crate::draft::{ChangeId, EditKey};
-use crate::game_profiles::PairStore;
+use crate::game_profiles::{KeyFunction, PairStore};
 use crate::icons::{AdvancedIcon, advanced_svg};
 use crate::key_matrix::{self, BOARD_WIDTH, KeyContent, KeyFace, KeyTone};
 use crate::keycodes::{HID_KEYS, KeyGroup, hid_name};
@@ -42,10 +45,6 @@ pub const DEFAULT_ACTUATION: TravelHundredthsMm = TravelHundredthsMm::from_hundr
 /// Paired-key slots per function on keyboards with a paired-key table (RS7: 20 each).
 /// No capability reports MT/TGL/RS limits, so the driver's documented table size is used.
 const PAIRED_SLOT_LIMIT: usize = 20;
-
-/// Key-class `0x7E` ids `5..=24` bind a key to DKS slot `0..=19` (`docs/protocols/atk-rs7.md`).
-const DKS_KEY_CLASS: u8 = 0x7E;
-const DKS_KEY_ID_BASE: u8 = 5;
 
 /// Snaps a travel distance onto `min + k * step` within `min..=max`.
 pub fn snap_travel(
@@ -646,8 +645,7 @@ impl AgnoPeriphApp {
                 vec![SettingChange::Socd(pairs)]
             }
             PairedMode::Dks => {
-                let Some(slot) = free_slot(snapshot.dks_bindings.iter().map(|b| b.key.value()))
-                else {
+                let Some(slot) = self.free_function_slot(PairedMode::Dks, None) else {
                     return;
                 };
                 let stages = ui.dks_stages.map(|_| None);
@@ -662,25 +660,14 @@ impl AgnoPeriphApp {
                         ));
                     }
                 }
-                let Ok(slot_u8) = u8::try_from(slot) else {
-                    return;
-                };
-                vec![
-                    SettingChange::Dks(DksBinding::new(KeyIndex::new(slot), stages)),
-                    SettingChange::KeyBinding {
-                        layer: 0,
-                        key: first,
-                        code: KeyCode::new(DKS_KEY_CLASS, DKS_KEY_ID_BASE + slot_u8),
-                    },
-                ]
+                KeyFunction::Dks {
+                    key: first,
+                    binding: DksBinding::new(KeyIndex::new(u16::from(slot)), stages),
+                }
+                .activation()
             }
             PairedMode::ModTap => {
-                let Some(slot) =
-                    free_slot(snapshot.mod_tap_bindings.iter().map(|b| u16::from(b.slot)))
-                else {
-                    return;
-                };
-                let Ok(slot) = u8::try_from(slot) else {
+                let Some(slot) = self.free_function_slot(PairedMode::ModTap, None) else {
                     return;
                 };
                 vec![SettingChange::ModTap(ModTapBinding::new(
@@ -692,12 +679,7 @@ impl AgnoPeriphApp {
                 ))]
             }
             PairedMode::Toggle => {
-                let Some(slot) =
-                    free_slot(snapshot.toggle_bindings.iter().map(|b| u16::from(b.slot)))
-                else {
-                    return;
-                };
-                let Ok(slot) = u8::try_from(slot) else {
+                let Some(slot) = self.free_function_slot(PairedMode::Toggle, None) else {
                     return;
                 };
                 vec![SettingChange::ToggleKey(ToggleKeyBinding::new(
@@ -841,9 +823,7 @@ impl AgnoPeriphApp {
 
     /// Switches an RS or SOCD pair on or off, keeping its settings while it is off.
     fn set_pair_enabled(&mut self, entry: PairedEntry, enabled: bool, cx: &mut Context<Self>) {
-        let Some(keys) = entry.pair_keys() else {
-            return;
-        };
+        let keys = entry.pair_keys();
         if self.is_busy() || self.is_loading() || self.is_selected_loading() {
             return;
         }
@@ -868,7 +848,6 @@ impl AgnoPeriphApp {
                 }
                 SettingChange::RapidSwitch(pairs)
             }
-            _ => return,
         };
         let mut changes = vec![change];
         self.paired.hovered = None;
@@ -884,7 +863,6 @@ impl AgnoPeriphApp {
                 match entry {
                     PairedEntry::Socd(pair) => store.disabled_socd.push(pair),
                     PairedEntry::RapidSwitch(pair) => store.disabled_rapid_switch.push(pair),
-                    _ => {}
                 }
             });
         }
@@ -921,17 +899,180 @@ impl AgnoPeriphApp {
                     .filter(|p| !(p.key_a == target.key_a && p.key_b == target.key_b))
                     .collect(),
             ),
-            PairedEntry::Dks(slot) => SettingChange::ClearDks { slot },
-            PairedEntry::ModTap { slot, key } => SettingChange::ClearModTap { slot, key },
-            PairedEntry::Toggle { slot, key } => SettingChange::ClearToggleKey { slot, key },
         };
         let mut changes = vec![change];
-        if let Some(keys) = entry.pair_keys() {
-            changes.extend(self.key_restore_changes(keys));
-            // A pair enabled again is still on record; it must not come back as disabled.
-            self.update_pair_store(|store| store.forget_disabled(entry));
-        }
+        changes.extend(self.key_restore_changes(entry.pair_keys()));
+        // A pair enabled again is still on record; it must not come back as disabled.
+        self.update_pair_store(|store| store.forget_disabled(entry));
         self.apply_changes(changes, JobOrigin::User(DraftScope::None), cx);
+    }
+
+    // ---- Single-key functions ---------------------------------------------------------
+
+    /// The active preset's disabled functions of one type. As with pairs, one the keyboard
+    /// still runs counts as active.
+    fn disabled_functions(&self, mode: PairedMode) -> Vec<KeyFunction> {
+        let (Some(store), Some(device)) = (self.pair_store(), self.selected_device()) else {
+            return Vec::new();
+        };
+        let active = active_functions(device);
+        store
+            .disabled_functions
+            .iter()
+            .filter(|f| f.mode() == mode && !active.iter().any(|other| other.is_same(f)))
+            .cloned()
+            .collect()
+    }
+
+    /// `wanted` if that slot is free, else the lowest free one. Slots that only another layer
+    /// or an unbound DKS entry uses are taken too.
+    fn free_function_slot(&self, mode: PairedMode, wanted: Option<u8>) -> Option<u8> {
+        let device = self.selected_device()?;
+        let he = device.hall_effect.as_ref()?;
+        let (class, base) = match mode {
+            PairedMode::Dks => (DKS_KEY_CLASS, DKS_KEY_ID_BASE),
+            PairedMode::ModTap => (TAP_DANCE_KEY_CLASS, 0),
+            PairedMode::Toggle => (TAP_DANCE_KEY_CLASS, TOGGLE_KEY_ID_BASE),
+            PairedMode::RapidSwitch | PairedMode::Socd => return None,
+        };
+        let layers = device.keymap.iter().flat_map(|km| &km.snapshot.layers);
+        let mut used: BTreeSet<u16> = layers
+            .flatten()
+            .filter(|code| code.class == class)
+            .filter_map(|code| code.id.checked_sub(base).map(u16::from))
+            .collect();
+        if mode == PairedMode::Dks {
+            used.extend(he.snapshot.dks_bindings.iter().map(|b| b.key.value()));
+        }
+        wanted
+            .filter(|&slot| !used.contains(&u16::from(slot)))
+            .or_else(|| u8::try_from(free_slot(used.into_iter())?).ok())
+    }
+
+    /// What `key` sends without a DKS, Mod-tap or Toggle function: the binding it had before,
+    /// or what its keycap says.
+    pub(crate) fn own_key_code(&self, device: &DeviceSnapshot, key: KeyIndex) -> Option<KeyCode> {
+        let saved = self
+            .config
+            .replaced_key_codes
+            .get(device.id().as_str())
+            .and_then(|codes| codes.get(&key.value()));
+        saved.copied().or_else(|| {
+            let he = device.hall_effect.as_ref()?;
+            let layout = KeyLayout::for_device(&device.info, &he.capabilities);
+            crate::keymap_panel::default_code(0, &layout, key, true)
+        })
+    }
+
+    /// Records what each key that `job` hands to a function sends now, and forgets the record
+    /// of keys that `job` gives a binding of their own.
+    pub(crate) fn remember_key_codes(&mut self, job: &WriteJob) {
+        let is_switch = matches!(job.origin, JobOrigin::ProfileSwitch { .. });
+        let is_dry_run = self.is_dry_run();
+        let Some(base_layer) = self
+            .device(&job.device)
+            .and_then(|d| d.keymap.as_ref())
+            .and_then(|km| km.snapshot.layers.first())
+            .cloned()
+        else {
+            return;
+        };
+        let records = self
+            .config
+            .replaced_key_codes
+            .entry(job.device.as_str().to_owned())
+            .or_default();
+        let before = records.clone();
+        for change in &job.changes {
+            let key = match change {
+                SettingChange::ModTap(binding) => binding.key,
+                SettingChange::ToggleKey(binding) => binding.key,
+                SettingChange::KeyBinding {
+                    layer: 0,
+                    key,
+                    code,
+                } => {
+                    if !is_key_function_code(*code) {
+                        // A preset switch only lends the key back; its record stays valid.
+                        if !is_switch && !is_dry_run {
+                            records.remove(&key.value());
+                        }
+                        continue;
+                    }
+                    *key
+                }
+                SettingChange::ResetKeymap if !is_dry_run => {
+                    records.clear();
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(&code) = base_layer.get(usize::from(key.value()))
+                && !is_key_function_code(code)
+            {
+                records.insert(key.value(), code);
+            }
+        }
+        if *records != before {
+            self.save_config();
+        }
+    }
+
+    /// Writes that turn `function` off and give its key back its own binding. The key comes
+    /// first, so a failure in between never leaves it pointing to an empty slot.
+    fn release_changes(&self, function: &KeyFunction) -> Vec<SettingChange> {
+        let key = function.key();
+        let code = self
+            .selected_raw()
+            .and_then(|device| self.own_key_code(device, key));
+        code.map(|code| SettingChange::KeyBinding {
+            layer: 0,
+            key,
+            code,
+        })
+        .into_iter()
+        .chain([function.clearing()])
+        .collect()
+    }
+
+    /// Switches a single-key function on or off, keeping its settings while it is off.
+    fn set_function_enabled(
+        &mut self,
+        function: KeyFunction,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy() || self.is_loading() || self.is_selected_loading() {
+            return;
+        }
+        self.paired.hovered = None;
+        let changes = if enabled {
+            let wanted = Some(function.slot());
+            let Some(slot) = self.free_function_slot(function.mode(), wanted) else {
+                return;
+            };
+            function.with_slot(slot).activation()
+        } else {
+            let changes = self.release_changes(&function);
+            self.update_pair_store(|store| {
+                store.disabled_functions.retain(|f| !f.is_same(&function));
+                store.disabled_functions.push(function);
+            });
+            changes
+        };
+        self.apply_changes(changes, JobOrigin::User(DraftScope::None), cx);
+    }
+
+    /// Deletes a single-key function. A disabled one isn't on the keyboard, so nothing is
+    /// written for it.
+    fn remove_function(&mut self, function: &KeyFunction, is_active: bool, cx: &mut Context<Self>) {
+        self.paired.hovered = None;
+        self.update_pair_store(|store| store.disabled_functions.retain(|f| !f.is_same(function)));
+        if is_active {
+            let changes = self.release_changes(function);
+            self.apply_changes(changes, JobOrigin::User(DraftScope::None), cx);
+        }
+        cx.notify();
     }
 
     fn set_pair_trigger_point(&mut self, value: i32, cx: &mut Context<Self>) {
@@ -1125,23 +1266,106 @@ fn free_slot(used: impl Iterator<Item = u16>) -> Option<u16> {
     (0..u16::try_from(PAIRED_SLOT_LIMIT).unwrap_or(20)).find(|slot| !used.contains(slot))
 }
 
-/// One configured paired / advanced key entry, for removal.
+impl KeyFunction {
+    fn key(&self) -> KeyIndex {
+        match self {
+            Self::Dks { key, .. } => *key,
+            Self::ModTap(binding) => binding.key,
+            Self::Toggle(binding) => binding.key,
+        }
+    }
+
+    fn mode(&self) -> PairedMode {
+        match self {
+            Self::Dks { .. } => PairedMode::Dks,
+            Self::ModTap(_) => PairedMode::ModTap,
+            Self::Toggle(_) => PairedMode::Toggle,
+        }
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.mode() == other.mode() && self.key() == other.key()
+    }
+
+    fn slot(&self) -> u8 {
+        match self {
+            Self::Dks { binding, .. } => u8::try_from(binding.key.value()).unwrap_or(0),
+            Self::ModTap(binding) => binding.slot,
+            Self::Toggle(binding) => binding.slot,
+        }
+    }
+
+    fn with_slot(mut self, slot: u8) -> Self {
+        match &mut self {
+            Self::Dks { binding, .. } => binding.key = KeyIndex::new(u16::from(slot)),
+            Self::ModTap(binding) => binding.slot = slot,
+            Self::Toggle(binding) => binding.slot = slot,
+        }
+        self
+    }
+
+    /// Writes that fill the slot and point the key to it.
+    fn activation(self) -> Vec<SettingChange> {
+        let slot = self.slot();
+        match self {
+            Self::Dks { key, binding } => vec![
+                SettingChange::Dks(binding),
+                SettingChange::KeyBinding {
+                    layer: 0,
+                    key,
+                    code: KeyCode::new(DKS_KEY_CLASS, DKS_KEY_ID_BASE.saturating_add(slot)),
+                },
+            ],
+            Self::ModTap(binding) => vec![SettingChange::ModTap(binding)],
+            Self::Toggle(binding) => vec![SettingChange::ToggleKey(binding)],
+        }
+    }
+
+    fn clearing(&self) -> SettingChange {
+        match self {
+            Self::Dks { binding, .. } => SettingChange::ClearDks { slot: binding.key },
+            Self::ModTap(binding) => SettingChange::ClearModTap {
+                slot: binding.slot,
+                key: binding.key,
+            },
+            Self::Toggle(binding) => SettingChange::ClearToggleKey {
+                slot: binding.slot,
+                key: binding.key,
+            },
+        }
+    }
+}
+
+/// Every single-key function the keyboard runs. DKS slots that no key uses are left out.
+fn active_functions(device: &DeviceSnapshot) -> Vec<KeyFunction> {
+    let Some(he) = device.hall_effect.as_ref() else {
+        return Vec::new();
+    };
+    let dks = he.snapshot.dks_bindings.iter().filter_map(|binding| {
+        Some(KeyFunction::Dks {
+            key: dks_key(device, binding.key)?,
+            binding: binding.clone(),
+        })
+    });
+    let mod_taps = he.snapshot.mod_tap_bindings.iter();
+    let toggles = he.snapshot.toggle_bindings.iter();
+    dks.chain(mod_taps.map(|b| KeyFunction::ModTap(*b)))
+        .chain(toggles.map(|b| KeyFunction::Toggle(*b)))
+        .collect()
+}
+
+/// One configured RS or SOCD pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PairedEntry {
     RapidSwitch(RapidSwitchPair),
     Socd(SocdPair),
-    Dks(KeyIndex),
-    ModTap { slot: u8, key: KeyIndex },
-    Toggle { slot: u8, key: KeyIndex },
 }
 
 impl PairedEntry {
-    /// Both keys of an RS or SOCD pair; `None` for the single-key functions.
-    fn pair_keys(self) -> Option<[KeyIndex; 2]> {
+    fn pair_keys(self) -> [KeyIndex; 2] {
         match self {
-            Self::RapidSwitch(pair) => Some([pair.key_a, pair.key_b]),
-            Self::Socd(pair) => Some([pair.key_a, pair.key_b]),
-            Self::Dks(_) | Self::ModTap { .. } | Self::Toggle { .. } => None,
+            Self::RapidSwitch(pair) => [pair.key_a, pair.key_b],
+            Self::Socd(pair) => [pair.key_a, pair.key_b],
         }
     }
 }
@@ -1188,7 +1412,6 @@ impl PairStore {
             PairedEntry::RapidSwitch(pair) => self
                 .disabled_rapid_switch
                 .retain(|p| !PairId::rapid_switch(*p).is_same_pair(PairId::rapid_switch(pair))),
-            PairedEntry::Dks(_) | PairedEntry::ModTap { .. } | PairedEntry::Toggle { .. } => {}
         }
     }
 }
