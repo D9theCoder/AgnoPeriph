@@ -231,22 +231,7 @@ pub fn encode_request(
     command: u8,
     args: &[u8],
 ) -> CoreResult<[u8; WLMOUSE_HID_BUFFER_LEN]> {
-    if args.len() > WLMOUSE_PACKET_LEN - WLMOUSE_HEADER_LEN {
-        return Err(CoreError::Validation(
-            "WLmouse command arguments exceed 58 bytes".to_owned(),
-        ));
-    }
-    let mut buf = [0u8; WLMOUSE_HID_BUFFER_LEN];
-    buf[0] = WLMOUSE_REPORT_ID;
-    let pkt = &mut buf[1..];
-    pkt[0] = status::REQUEST;
-    pkt[1] = 0x00;
-    pkt[2] = tgt;
-    pkt[3] = length;
-    pkt[4] = pg;
-    pkt[5] = command;
-    pkt[WLMOUSE_HEADER_LEN..WLMOUSE_HEADER_LEN + args.len()].copy_from_slice(args);
-    Ok(buf)
+    agnoperiph_driver_xvi::protocol::encode_frame(tgt, length, pg, command, args)
 }
 
 /// Strict validator enforcing 65-byte Feature reports with Report ID `0x00` and request status `0x00`.

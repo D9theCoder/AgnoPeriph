@@ -9,7 +9,7 @@ This file is the authoritative project guideline for Claude. `GEMINI.md` is the 
 ## 1. Mission & Scope
 **AgnoPeriph** is a lightweight, unified, brand-agnostic Windows desktop peripheral manager written entirely in **Rust**, with a modular USB HID backend and a native GPU-accelerated frontend powered by **`gpui-kit`** (`0.11.0`).
 
-Target peripherals (11 protocol driver crates):
+Target peripherals (16 protocol driver crates):
 1. **Logitech** — HID++ 1.0 / 2.0 mice and keyboards (wired, Lightspeed, Bolt, Unifying).
 2. **Lamzu** — Atlantis series (CompX Report-8) and Maya / Aurora codec.
 3. **ATK / VGN / VXE** — DuckBread (`0xFF60`) & GTech (`0xFF01`) Hall Effect keyboards (ATK RS7, ATK68/75, etc.) and `0xFF02` mice.
@@ -21,6 +21,13 @@ Target peripherals (11 protocol driver crates):
 9. **Endgame Gear** — `0xA0`/`0xA1` config-blob mice (OP1/XM2 8K & 4K Wireless).
 10. **Wooting** — ARM / Hall Effect keyboards (`VID 0x31E3`, 60HE/80HE/Two HE/UwU).
 11. **QMK / VIA** — VIA Raw HID keyboards (`0xFF60:0x0061`: Keychron, Lemokey, NuPhy, MonsGeek, Drop, etc.).
+12. **CompX Report-8 (shared)** — Attack Shark, Scyrox, Zaopin, Redragon M933-ULT, GravaStar, Teevolution, Fantech, G-Wolves, Cherry Xtrfy M64, and Pulsar mice on Nordic (`0x3554`) or Areson (`0x25A7`) receivers. The model comes from the handshake CID/MID.
+13. **XVI page/command (shared)** — Lamzu Aurora, CRDRAKO, LunaFury, Attack Shark R5/R6/R8, RAWM, Vancer, Unius, Pwnage, Hitscan, older G-Wolves, Glorious O2/D2 Pro (battery only).
+14. **ASUS** — ROG / TUF mice (`VID 0x0B05`).
+15. **HyperX** — Pulsefire Haste 2 S and Haste 2 Wireless.
+16. **VAXEE** — wireless mice (`VID 0x3057`).
+
+A new brand on a shared wire format is a catalog entry in `driver-compx` or `driver-xvi`, not a new crate.
 
 ---
 
@@ -54,21 +61,28 @@ crates/cli           ──┼──▶ crates/drivers/* ──▶ crates/transp
 crates/ui            ─────▶ crates/winsys
 ```
 
+`driver-compx` and `driver-xvi` are shared codec crates. Brand drivers may depend on them for framing. They depend on no other driver.
+
 | Crate | Package Name | Responsibility | Allowed Dependencies |
 | --- | --- | --- | --- |
 | `crates/core` | `agnoperiph-core` | Brand-agnostic hardware traits (`Peripheral`, `PointerDevice`, `HallEffectKeyboard`, `RgbController`, `BatteryMonitor`, `ProfileManager`), strongly typed validated models, `DeviceRegistry`. | Pure Rust only (`serde`, `thiserror`). **Zero** `hidapi`, OS, or UI dependencies. `#![forbid(unsafe_code)]`. |
-| `crates/transport` | `agnoperiph-transport` | `HidTransport`, `HidEnumerator`, `GuardedTransport` (`--dry-run`, `PacketValidator`, `PacketSink`), `HidapiTransport`, deterministic `MockHidTransport`. | `agnoperiph-core`, `hidapi`, `thiserror`, `serde`, `tracing`, `hex`. |
+| `crates/transport` | `agnoperiph-transport` | `HidTransport`, `HidEnumerator`, `GuardedTransport` (`--dry-run`, `PacketValidator`, `PacketSink`), `HidapiTransport`, deterministic `MockHidTransport`, stateful `VirtualHidDevice`, reusable `conformance` checks. | `agnoperiph-core`, `hidapi`, `thiserror`, `serde`, `tracing`, `hex`. |
 | `crates/drivers/driver-logitech` | `agnoperiph-driver-logitech` | Logitech HID++ 1.0 / 2.0 mice & keyboards. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
-| `crates/drivers/driver-lamzu` | `agnoperiph-driver-lamzu` | Lamzu Atlantis (CompX) & Aurora mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
-| `crates/drivers/driver-atk` | `agnoperiph-driver-atk` | ATK / VGN / VXE Hall Effect keyboards (`0xFF60`, `0xFF01`) & mice (`0xFF02`). | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
+| `crates/drivers/driver-lamzu` | `agnoperiph-driver-lamzu` | Lamzu Atlantis (CompX) mice. `driver-xvi` serves the Aurora mice. | `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-driver-compx` (frame codec), `thiserror`, `tracing`, `hex`. |
+| `crates/drivers/driver-atk` | `agnoperiph-driver-atk` | ATK / VGN / VXE Hall Effect keyboards (`0xFF60`, `0xFF01`) & mice (`0xFF02`). | `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-driver-compx` (frame codec), `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-mchose` | `agnoperiph-driver-mchose` | MCHOSE M-HUB V2/V3 & A5 Gen1 mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-razer` | `agnoperiph-driver-razer` | Razer 90-byte HID Feature mice & multi-zone RGB. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
-| `crates/drivers/driver-pulsar` | `agnoperiph-driver-pulsar` | Pulsar Report-8 Flash & XS-1 mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
+| `crates/drivers/driver-pulsar` | `agnoperiph-driver-pulsar` | Pulsar Report-8 Flash & XS-1 mice. | `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-driver-compx` (frame codec), `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-finalmouse` | `agnoperiph-driver-finalmouse` | Finalmouse UltralightX / Starlight X 64-byte HID mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
-| `crates/drivers/driver-wlmouse` | `agnoperiph-driver-wlmouse` | WLmouse CompX 64-byte Feature mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
+| `crates/drivers/driver-wlmouse` | `agnoperiph-driver-wlmouse` | WLmouse CompX 64-byte Feature mice. | `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-driver-xvi` (frame codec), `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-endgame-gear` | `agnoperiph-driver-endgame-gear` | Endgame Gear OP1/XM2 8K & 4K Wireless mice. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-wooting` | `agnoperiph-driver-wooting` | Wooting Hall Effect keyboards (`VID 0x31E3`). | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-via` | `agnoperiph-driver-via` | QMK / VIA Raw HID keyboards (`0xFF60:0x0061`). | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
+| `crates/drivers/driver-compx` | `agnoperiph-driver-compx` | Shared CompX Report-8 codec, flash map and multi-brand mice. | `agnoperiph-core`, `agnoperiph-transport`. |
+| `crates/drivers/driver-xvi` | `agnoperiph-driver-xvi` | Shared XVI page/command codec and multi-brand mice. | `agnoperiph-core`, `agnoperiph-transport`. |
+| `crates/drivers/driver-asus` | `agnoperiph-driver-asus` | ASUS ROG / TUF mice. | `agnoperiph-core`, `agnoperiph-transport`. |
+| `crates/drivers/driver-hyperx` | `agnoperiph-driver-hyperx` | HyperX Pulsefire Haste 2 mice. | `agnoperiph-core`, `agnoperiph-transport`. |
+| `crates/drivers/driver-vaxee` | `agnoperiph-driver-vaxee` | VAXEE wireless mice. | `agnoperiph-core`, `agnoperiph-transport`. |
 | `crates/winsys` | `agnoperiph-winsys` | Safe wrappers over Win32 calls, one module per facility (`instance`: single running instance and show requests; `processes`: running process names from a Toolhelp32 snapshot; `foreground`: a `SetWinEventHook` notice of foreground window changes, on its own thread). The only crate allowed to use `unsafe`. | `windows-sys`. No workspace crates. |
 | `crates/cli` | `agnoperiph-cli` | Headless CLI (`list`, `probe`, `get`, `set`, `--dry-run`, `--trace-hex`, `--json`). | `agnoperiph-core`, `agnoperiph-transport`, drivers, `clap`, `anyhow`, `serde_json`, `tracing-subscriber`. `#![forbid(unsafe_code)]`. |
 | `crates/ui` | `agnoperiph` | Native Windows GPU frontend (active workspace member). | **`gpui-kit = "0.11.0"`** (single UI dependency), `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-winsys`, drivers. `#![forbid(unsafe_code)]`. |
@@ -98,6 +112,14 @@ When implementing or maintaining drivers for hardware you cannot test physically
    - Multi-entity responses (e.g., bootloader entity listed before main firmware) and split Windows HID collections.
 4. **Stay conservative & make field issues replayable:** When a mutating command cannot be verified on physical hardware, gate it strictly on read-only capabilities (e.g., disable uninitialized profile slots in the UI rather than blindly rewriting flash) and preserve full TX/RX hex traces via `PacketSink` so real-device bug reports can be replayed directly in `MockHidTransport` regression tests.
 
+### 4.2 Simulated Devices for Unowned Hardware
+The maintainer owns almost none of the supported mice. Every new driver must therefore pass these three layers before it is registered:
+1. **Simulated firmware:** implement `agnoperiph_transport::VirtualFirmware` in the driver's tests and open the real driver on a `VirtualHidDevice`. The simulator keeps settings in memory, so a write followed by a read proves both directions. Write it from the protocol document, not from the driver's encoder. Make it panic on a command that the document does not list.
+2. **Conformance:** run `conformance::check_pointer_round_trip` for every catalog entry, and `conformance::call_every_setter` in dry-run mode with an assertion that no write reached the device. Add the hostile states from §4.1 (notification noise, stale reply, busy, asleep, silent).
+3. **Independent evidence:** compare the encoders with bytes that this repository did not make, such as output from the reference project's encoder (`driver-compx/fixtures/dpi-vectors.txt`) or measured replies published by the reference (`driver-vaxee`).
+
+A simulator proves that the driver agrees with the documentation. It does not prove that the documentation agrees with the mouse. Mark such support as *simulator-tested* in `README.md` until a user confirms it on hardware, and ask that user for a `--trace-hex` log to add as a regression test.
+
 ---
 
 ## 5. Protocol Documentation & Reference Blueprints
@@ -117,6 +139,15 @@ Study and port documented wire formats from:
 - Lamzu CompX vs. Aurora: `https://github.com/qu1ncky/BatteryTray`
 - ATK Keyboards (`0xFF01`): `https://github.com/bsdrop/atk68`
 - Logitech HID++ 1.0/2.0: `https://github.com/libratbag/libratbag`, `https://github.com/pwr-Solaar/Solaar`, `https://github.com/Gianlz/pxmouse`
+
+- All mouse brands, first choice for the shared CompX and XVI formats: `https://github.com/OpenMouse-Project/mouse-protocol`; keyboards: `https://github.com/OpenMouse-Project/keyboard-protocol`
+- Razer: `https://github.com/openrazer/openrazer`
+- SteelSeries and other wired mice: `https://github.com/flozz/rivalcfg`
+- ASUS: `https://github.com/seerge/g-helper`
+- HyperX: `https://github.com/PMarinov1994/ngenuity-linux-cli`
+- Corsair: `https://github.com/jurkovic-nikola/OpenLinkHub`
+
+When two references disagree, leave the setting out and preserve the raw value (example: the Logitech `0x2202` lift-off byte).
 
 If a wire format is not covered by these references, stop and ask the user for documentation rather than probing live hardware.
 

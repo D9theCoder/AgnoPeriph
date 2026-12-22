@@ -19,6 +19,11 @@ Before implementing Rust driver code for any newly discovered protocol or comman
 - `atk-mice.md` — ATK / VGN / VXE (`0x08` EEPROM) gaming mice
 - `atk-ff01.md` — ATK68 / ATK75 (`0xFF01` GTech) Hall Effect keyboards
 - `mchose.md` — MCHOSE V2 (`0x11`/`0x12`), V3 (`0x4D`), and A5 Gen1 (`0x2023`) gaming mice
+- `compx-report8.md` — Shared CompX Report-8 mice (Attack Shark, Scyrox, Zaopin, Redragon, GravaStar, Teevolution, Fantech, G-Wolves, Cherry Xtrfy, Pulsar Nordic)
+- `xvi-page-command.md` — Shared XVI page/command mice (Lamzu Aurora, CRDRAKO, Attack Shark R5/R6/R8, G-Wolves, Pwnage, Hitscan, Glorious)
+- `asus-rog.md` — ASUS ROG / TUF mice
+- `hyperx-universal.md` — HyperX Pulsefire Haste 2 S / Haste 2 Wireless
+- `vaxee.md` — VAXEE wireless mice
 - `razer-hid.md` — Razer 90-byte Feature Report mice (Viper, DeathAdder, Basilisk, Naga, Orochi)
 - `pulsar-hid.md` — Pulsar Report-8 Flash & XS-1 mice (X2, X2V2, X2H, X2 CrazyLight, Xlite, X3)
 - `finalmouse-hid.md` — Finalmouse UltralightX & Starlight X mice

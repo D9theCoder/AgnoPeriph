@@ -31,12 +31,13 @@ use crate::rgb::LedDescriptor;
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink, ReadMatch};
 
 use crate::protocol::{
-    HIDPP_USAGE_PAGE_USB, HIDPP20_ERR_BUSY, HIDPP20_ERR_INVALID_ARGUMENT, HidppReply, LOGITECH_VID,
-    OnboardProfileEntry, decode_battery_status, decode_battery_voltage, decode_dpi_list,
-    decode_firmware_entity, decode_profile_mode, decode_report_rate_mask, decode_unified_battery,
-    encode_long_request, encode_profile_mode, feature, hidpp_validator, hidpp20_error_name,
-    is_excluded_webcam_pid, is_receiver_pid, match_reply, parse_profile_directory,
-    polling_rate_from_ms, polling_rate_to_ms, resolve_active_profile_slot,
+    ExtendedDpi, HIDPP_USAGE_PAGE_USB, HIDPP20_ERR_BUSY, HIDPP20_ERR_INVALID_ARGUMENT, HidppReply,
+    LOGITECH_VID, OnboardProfileEntry, decode_battery_status, decode_battery_voltage,
+    decode_dpi_list, decode_dpi_ranges, decode_extended_rate_mask, decode_firmware_entity,
+    decode_profile_mode, decode_report_rate_mask, decode_unified_battery, encode_long_request,
+    encode_profile_mode, extended_rate_from_index, extended_rate_index, feature, hidpp_validator,
+    hidpp20_error_name, is_excluded_webcam_pid, is_receiver_pid, match_reply,
+    parse_profile_directory, polling_rate_from_ms, polling_rate_to_ms, resolve_active_profile_slot,
 };
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(1_000);
@@ -113,6 +114,7 @@ pub struct LogitechHidppDevice<T: HidTransport> {
     fn_inversion: Option<FnInversionVariant>,
     disable_keys_capacity: Option<usize>,
     controls: Vec<LogitechControlInfo>,
+    has_extended_dpi: bool,
 }
 
 impl<T: HidTransport> fmt::Debug for LogitechHidppDevice<T> {
@@ -203,6 +205,7 @@ impl<T: HidTransport> LogitechHidppDevice<T> {
             fn_inversion: None,
             disable_keys_capacity: None,
             controls: Vec::new(),
+            has_extended_dpi: false,
         };
 
         if let Some(serial) = desc.serial_number {
@@ -474,6 +477,9 @@ impl<T: HidTransport> LogitechHidppDevice<T> {
             PointerCapabilities::new(dpi_min, dpi_max, dpi_step, 5)
                 .with_polling_rates(self.report_rates.clone())
         });
+        if !has_dpi {
+            self.discover_extended_pointer(has_rate)?;
+        }
 
         // 6. Onboard profiles capability probe (0x8100)
         self.profile_caps = None;
@@ -503,6 +509,86 @@ impl<T: HidTransport> LogitechHidppDevice<T> {
 
         Ok(())
     }
+}
+
+/// Mice from the PRO X SUPERLIGHT 2 on replace `0x2201`/`0x8060` with `0x2202`/`0x8061`.
+impl<T: HidTransport> LogitechHidppDevice<T> {
+    fn discover_extended_pointer(&mut self, has_legacy_rate: bool) -> CoreResult<()> {
+        if self
+            .resolve_feature(feature::EXTENDED_ADJUSTABLE_DPI)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let caps = self.call_feature(feature::EXTENDED_ADJUSTABLE_DPI, 1, &[0], false)?;
+        let has_separate_y = caps[2] & 0x01 != 0;
+        let (dpi_min, dpi_max, dpi_step) = self.read_extended_dpi_ranges()?;
+
+        if !has_legacy_rate
+            && self
+                .resolve_feature(feature::EXTENDED_REPORT_RATE)?
+                .is_some()
+        {
+            let mask = self.call_feature(feature::EXTENDED_REPORT_RATE, 1, &[], false)?;
+            self.report_rates = decode_extended_rate_mask(u16::from_be_bytes([mask[0], mask[1]]));
+        }
+
+        let pointer_caps = PointerCapabilities::new(dpi_min, dpi_max, dpi_step, 1)
+            .with_xy_independent_dpi(has_separate_y)
+            .with_polling_rates(self.report_rates.clone());
+        self.pointer_caps = Some(pointer_caps);
+        self.has_extended_dpi = true;
+        Ok(())
+    }
+
+    /// The list arrives in pages of 13 bytes, so a value can start on one page and end on the next.
+    fn read_extended_dpi_ranges(&mut self) -> CoreResult<(u32, u32, u32)> {
+        const MAX_PAGES: u8 = 16;
+        let mut list = Vec::new();
+        for page in 0..MAX_PAGES {
+            let reply = self.call_feature(
+                feature::EXTENDED_ADJUSTABLE_DPI,
+                2,
+                &[0x00, 0x00, page],
+                false,
+            )?;
+            list.extend_from_slice(&reply[3..]);
+            if list.ends_with(&[0, 0]) {
+                break;
+            }
+        }
+        decode_dpi_ranges(&list)
+    }
+
+    fn read_extended_dpi(&mut self) -> CoreResult<ExtendedDpi> {
+        let reply = self.call_feature(feature::EXTENDED_ADJUSTABLE_DPI, 5, &[0], false)?;
+        Ok(ExtendedDpi::decode(&reply))
+    }
+
+    /// Writes the sensor settings and reads them back: in onboard mode the active profile can
+    /// override a live write without reporting an error.
+    fn write_extended_dpi(&mut self, mut wanted: ExtendedDpi) -> CoreResult<()> {
+        let caps = self.pointer_capabilities();
+        if !caps.supports_xy_independent_dpi {
+            wanted.y = 0;
+        }
+        self.call_feature(feature::EXTENDED_ADJUSTABLE_DPI, 6, &wanted.encode(), true)?;
+        if self.transport.is_dry_run() {
+            return Ok(());
+        }
+        let kept = self.read_extended_dpi()?;
+        if kept.x == wanted.x && (wanted.y == 0 || kept.y == wanted.y) {
+            Ok(())
+        } else {
+            Err(not_kept("sensor settings"))
+        }
+    }
+}
+
+fn not_kept(what: &str) -> CoreError {
+    CoreError::Protocol(format!(
+        "the mouse did not keep the new {what}; switch its profile mode to Host Controlled and try again"
+    ))
 }
 
 impl<T: HidTransport> Peripheral for LogitechHidppDevice<T> {
@@ -617,13 +703,30 @@ impl<T: HidTransport> PointerDevice for LogitechHidppDevice<T> {
     }
 
     fn read_pointer_state(&mut self) -> CoreResult<PointerSnapshot> {
-        let dpi_resp = self.call_feature(feature::ADJUSTABLE_DPI, 2, &[0], false)?;
-        let current_dpi = u32::from(u16::from_be_bytes([dpi_resp[1], dpi_resp[2]]));
-        let stage = DpiStage::new(0, DpiValue::new(current_dpi)?);
+        let stage = if self.has_extended_dpi {
+            let caps = self.pointer_capabilities();
+            let sensor = self.read_extended_dpi()?;
+            let stage = DpiStage::new(0, DpiValue::new(u32::from(sensor.x))?);
+            if caps.supports_xy_independent_dpi && sensor.y != sensor.x {
+                stage.with_y(DpiValue::new(u32::from(sensor.y))?)
+            } else {
+                stage
+            }
+        } else {
+            let dpi_resp = self.call_feature(feature::ADJUSTABLE_DPI, 2, &[0], false)?;
+            let current_dpi = u32::from(u16::from_be_bytes([dpi_resp[1], dpi_resp[2]]));
+            DpiStage::new(0, DpiValue::new(current_dpi)?)
+        };
 
         let polling_rate = if self.resolve_feature(feature::REPORT_RATE)?.is_some() {
             let rate_resp = self.call_feature(feature::REPORT_RATE, 1, &[], false)?;
             polling_rate_from_ms(rate_resp[0])?
+        } else if self
+            .resolve_feature(feature::EXTENDED_REPORT_RATE)?
+            .is_some()
+        {
+            let rate_resp = self.call_feature(feature::EXTENDED_REPORT_RATE, 2, &[], false)?;
+            extended_rate_from_index(rate_resp[0])?
         } else {
             PollingRateHz::Hz1000
         };
@@ -640,6 +743,15 @@ impl<T: HidTransport> PointerDevice for LogitechHidppDevice<T> {
             actual: active_dpi.to_string(),
             expected: "1..=65535".to_owned(),
         })?;
+        if self.has_extended_dpi {
+            let y = stages[usize::from(active_ix)].effective_y().value();
+            let lod = self.read_extended_dpi()?.lod;
+            return self.write_extended_dpi(ExtendedDpi {
+                x: dpi_u16,
+                y: u16::try_from(y).unwrap_or(dpi_u16),
+                lod,
+            });
+        }
         let [hi, lo] = dpi_u16.to_be_bytes();
         self.call_feature(feature::ADJUSTABLE_DPI, 3, &[0x00, hi, lo], true)?;
         Ok(())
@@ -655,6 +767,19 @@ impl<T: HidTransport> PointerDevice for LogitechHidppDevice<T> {
     fn set_polling_rate(&mut self, rate: PollingRateHz) -> CoreResult<()> {
         let caps = self.pointer_capabilities();
         caps.validate_polling_rate(rate)?;
+        if self.resolve_feature(feature::REPORT_RATE)?.is_none() {
+            let index = extended_rate_index(rate);
+            self.call_feature(feature::EXTENDED_REPORT_RATE, 3, &[index], true)?;
+            if self.transport.is_dry_run() {
+                return Ok(());
+            }
+            let kept = self.call_feature(feature::EXTENDED_REPORT_RATE, 2, &[], false)?;
+            return if kept[0] == index {
+                Ok(())
+            } else {
+                Err(not_kept("report rate"))
+            };
+        }
         let ms = polling_rate_to_ms(rate)?;
         self.call_feature(feature::REPORT_RATE, 2, &[ms], true)?;
         Ok(())
@@ -1299,5 +1424,132 @@ mod tests {
         let mut dev = LogitechHidppDevice::open(mock, Some(1), false, None).unwrap();
         let battery = dev.as_battery_mut().unwrap().read_battery().unwrap();
         assert_eq!(battery.percentage, Some(85));
+    }
+}
+
+#[cfg(test)]
+mod extended_pointer_tests {
+    use super::*;
+    use agnoperiph_transport::conformance::{call_every_setter, check_pointer_round_trip};
+    use agnoperiph_transport::{
+        HidDeviceDescriptor, ReportKind, VirtualFirmware, VirtualHidDevice, VirtualReply,
+    };
+
+    use crate::protocol::{LONG_REPORT_LEN, REPORT_ID_LONG};
+
+    /// HID++ 2.0 firmware with the feature set of a PRO X SUPERLIGHT 2: `0x2202` and `0x8061`,
+    /// but neither `0x2201` nor `0x8060`.
+    struct SuperlightFirmware {
+        sensor: [u8; 10],
+        rate_index: u8,
+        is_onboard: bool,
+    }
+
+    const FEATURES: [u16; 5] = [
+        feature::ROOT,
+        feature::DEVICE_NAME_TYPE,
+        feature::UNIFIED_BATTERY,
+        feature::EXTENDED_ADJUSTABLE_DPI,
+        feature::EXTENDED_REPORT_RATE,
+    ];
+
+    /// 100 to 200 by 1, to 1000 by 5, then to 44,000 by 50: 14 bytes and a terminator, so the
+    /// list crosses a page boundary in the middle of a value.
+    const DPI_LIST: [u8; 26] = [
+        0x00, 0x64, 0xE0, 0x01, 0x00, 0xC8, 0xE0, 0x05, 0x03, 0xE8, 0xE0, 0x32, 0xAB, 0xE0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    impl VirtualFirmware for SuperlightFirmware {
+        fn handle(&mut self, _kind: ReportKind, report: &[u8]) -> Vec<VirtualReply> {
+            let function = report[3] >> 4;
+            let args = &report[4..];
+            let mut data = [0u8; 16];
+            match (FEATURES[usize::from(report[2])], function) {
+                (feature::ROOT, 0) => {
+                    let id = u16::from_be_bytes([args[0], args[1]]);
+                    let index = FEATURES.iter().position(|&known| known == id);
+                    data[0] = u8::try_from(index.unwrap_or(0)).unwrap();
+                }
+                (feature::ROOT, 1) => data[..3].copy_from_slice(&[4, 2, args[2]]),
+                (feature::DEVICE_NAME_TYPE, 0) => data[0] = 9,
+                (feature::DEVICE_NAME_TYPE, 1) => data[..9].copy_from_slice(b"PRO X SL2"),
+                (feature::UNIFIED_BATTERY, 1) => data[0] = 71,
+                (feature::EXTENDED_ADJUSTABLE_DPI, 1) => data[2] = 0x03,
+                (feature::EXTENDED_ADJUSTABLE_DPI, 2) => {
+                    data[2] = args[2];
+                    data[3..].copy_from_slice(&DPI_LIST[usize::from(args[2]) * 13..][..13]);
+                }
+                (feature::EXTENDED_ADJUSTABLE_DPI, 5) => data[..10].copy_from_slice(&self.sensor),
+                (feature::EXTENDED_ADJUSTABLE_DPI, 6) => {
+                    if !self.is_onboard {
+                        self.sensor[1..3].copy_from_slice(&args[1..3]);
+                        self.sensor[5..7].copy_from_slice(&args[3..5]);
+                        self.sensor[9] = args[5];
+                    }
+                }
+                (feature::EXTENDED_REPORT_RATE, 1) => data[..2].copy_from_slice(&[0x00, 0x7F]),
+                (feature::EXTENDED_REPORT_RATE, 2) => data[0] = self.rate_index,
+                (feature::EXTENDED_REPORT_RATE, 3) => {
+                    if !self.is_onboard {
+                        self.rate_index = args[0];
+                    }
+                }
+                other => panic!("the driver sent {other:04X?}"),
+            }
+            let mut reply = vec![0u8; LONG_REPORT_LEN];
+            reply[..4].copy_from_slice(&[REPORT_ID_LONG, report[1], report[2], report[3]]);
+            reply[4..20].copy_from_slice(&data);
+            vec![VirtualReply::Input(reply)]
+        }
+    }
+
+    fn superlight(is_onboard: bool) -> VirtualHidDevice<SuperlightFirmware> {
+        VirtualHidDevice::new(
+            HidDeviceDescriptor::new(LOGITECH_VID, 0xC09B, 0xFF00, 2, 2, "virtual://superlight"),
+            SuperlightFirmware {
+                // X is stored; Y is zero, which means that its default (1600) applies.
+                sensor: [0, 0x06, 0x40, 0x06, 0x40, 0, 0, 0x06, 0x40, 2],
+                rate_index: 3,
+                is_onboard,
+            },
+        )
+    }
+
+    #[test]
+    fn a_superlight_2_keeps_what_the_driver_writes() {
+        let notification = vec![0x11, 0x01, 0x04, 0x00, 71, 8, 0, 0];
+        let mouse = superlight(false).with_notification_noise(notification);
+        let mut device = LogitechHidppDevice::open(mouse, Some(1), false, None).unwrap();
+        let caps = device.pointer_capabilities();
+        assert_eq!((caps.dpi_min, caps.dpi_max), (100, 44_000));
+        assert_eq!(caps.supported_polling_rates.len(), 7);
+        check_pointer_round_trip(&mut device);
+        // The lift-off code is not decoded, so every DPI write has to carry it along.
+        assert_eq!(device.transport().inner().firmware().sensor[9], 2);
+    }
+
+    #[test]
+    fn an_onboard_profile_that_overrides_a_write_is_reported() {
+        let mut device = LogitechHidppDevice::open(superlight(true), Some(1), false, None).unwrap();
+        let err = device.set_polling_rate(PollingRateHz::Hz8000).unwrap_err();
+        assert!(err.to_string().contains("Host Controlled"), "{err}");
+        let stage = DpiStage::new(0, DpiValue::new(800).unwrap());
+        assert!(device.set_dpi_stages(&[stage], 0).is_err());
+    }
+
+    #[test]
+    fn dry_run_logs_writes_without_sending_them() {
+        let mut device = LogitechHidppDevice::open(superlight(false), Some(1), true, None).unwrap();
+        let state = device.read_pointer_state().unwrap();
+        let result = call_every_setter(&mut device, &state);
+        // Direct stage switching is not a Logitech feature, so that one setter is refused.
+        assert!(result.is_err());
+        device.set_polling_rate(PollingRateHz::Hz8000).unwrap();
+        for sent in device.transport().inner().sent_reports() {
+            let call = (FEATURES[usize::from(sent.bytes[2])], sent.bytes[3] >> 4);
+            assert_ne!(call, (feature::EXTENDED_ADJUSTABLE_DPI, 6));
+            assert_ne!(call, (feature::EXTENDED_REPORT_RATE, 3));
+        }
     }
 }

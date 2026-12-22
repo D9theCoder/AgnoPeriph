@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod protocol;
+pub mod xs1;
 
 use std::fmt;
 use std::sync::Arc;

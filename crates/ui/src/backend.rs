@@ -21,17 +21,23 @@ use agnoperiph_core::{
     RapidSwitchPair, RapidTriggerConfig, RgbCapabilities, RgbEffect, RgbSnapshot, RgbZoneId,
     SocdPair, ToggleKeyBinding, TravelHundredthsMm,
 };
+use agnoperiph_driver_asus::AsusDevice;
 use agnoperiph_driver_atk::{AtkDevice, protocol as atk_protocol};
+use agnoperiph_driver_compx::CompxDevice;
 use agnoperiph_driver_endgame_gear::EndgameGearDevice;
 use agnoperiph_driver_finalmouse::FinalmouseDevice;
+use agnoperiph_driver_hyperx::HyperxDevice;
 use agnoperiph_driver_lamzu::LamzuAtlantisDevice;
 use agnoperiph_driver_logitech::LogitechHidppDevice;
 use agnoperiph_driver_mchose::MchoseDevice;
 use agnoperiph_driver_pulsar::PulsarDevice;
+use agnoperiph_driver_pulsar::xs1::PulsarXs1Device;
 use agnoperiph_driver_razer::RazerDevice;
+use agnoperiph_driver_vaxee::VaxeeDevice;
 use agnoperiph_driver_via::ViaKeyboardDevice;
 use agnoperiph_driver_wlmouse::WLmouseDevice;
 use agnoperiph_driver_wooting::WootingDevice;
+use agnoperiph_driver_xvi::XviDevice;
 use agnoperiph_transport::{
     HidDeviceDescriptor, HidEnumerator, HidTransport, HidapiEnumerator, MemoryPacketSink,
     PacketSink, PacketTraceEntry, TransportResult,
@@ -1596,6 +1602,12 @@ fn build_registry() -> DeviceRegistry {
     registry.register_driver(agnoperiph_driver_endgame_gear::driver_descriptor());
     registry.register_driver(agnoperiph_driver_wooting::driver_descriptor());
     registry.register_driver(agnoperiph_driver_via::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_pulsar::xs1::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_compx::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_xvi::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_asus::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_hyperx::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_vaxee::driver_descriptor());
     registry
 }
 
@@ -1635,6 +1647,26 @@ fn open_driver(
         )?)),
         "wooting-he" => Ok(Box::new(WootingDevice::open(wrapped, dry_run, Some(sink))?)),
         "qmk-via" => Ok(Box::new(ViaKeyboardDevice::open(
+            wrapped,
+            dry_run,
+            Some(sink),
+        )?)),
+        agnoperiph_driver_asus::DRIVER_ID => {
+            Ok(Box::new(AsusDevice::open(wrapped, dry_run, Some(sink))?))
+        }
+        agnoperiph_driver_compx::DRIVER_ID => {
+            Ok(Box::new(CompxDevice::open(wrapped, dry_run, Some(sink))?))
+        }
+        agnoperiph_driver_hyperx::DRIVER_ID => {
+            Ok(Box::new(HyperxDevice::open(wrapped, dry_run, Some(sink))?))
+        }
+        agnoperiph_driver_vaxee::DRIVER_ID => {
+            Ok(Box::new(VaxeeDevice::open(wrapped, dry_run, Some(sink))?))
+        }
+        agnoperiph_driver_xvi::DRIVER_ID => {
+            Ok(Box::new(XviDevice::open(wrapped, dry_run, Some(sink))?))
+        }
+        agnoperiph_driver_pulsar::xs1::DRIVER_ID => Ok(Box::new(PulsarXs1Device::open(
             wrapped,
             dry_run,
             Some(sink),

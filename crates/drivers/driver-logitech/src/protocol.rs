@@ -148,12 +148,14 @@ pub mod feature {
     pub const BATTERY_VOLTAGE: u16 = 0x1001;
     pub const UNIFIED_BATTERY: u16 = 0x1004;
     pub const ADJUSTABLE_DPI: u16 = 0x2201;
+    pub const EXTENDED_ADJUSTABLE_DPI: u16 = 0x2202;
     pub const REPROG_CONTROLS_V4: u16 = 0x1B04;
     pub const FN_INVERSION: u16 = 0x40A0;
     pub const NEW_FN_INVERSION: u16 = 0x40A2;
     pub const K375S_FN_INVERSION: u16 = 0x40A3;
     pub const DISABLE_KEYS_BY_USAGE: u16 = 0x4522;
     pub const REPORT_RATE: u16 = 0x8060;
+    pub const EXTENDED_REPORT_RATE: u16 = 0x8061;
     pub const COLOR_LED_EFFECTS: u16 = 0x8070;
     pub const RGB_EFFECTS: u16 = 0x8071;
     pub const ONBOARD_PROFILES: u16 = 0x8100;
@@ -490,8 +492,13 @@ pub fn match_reply(
 /// Follows the HID++ 2.0 specification (`v >> 13 == 0b111` indicates a step marker `v & 0x1FFF`
 /// between the previous and next entries).
 pub fn decode_dpi_list(params: &[u8; 16]) -> CoreResult<(u32, u32, u32)> {
-    let mut raw_values = Vec::with_capacity(7);
-    let (pairs, _) = params[1..15].as_chunks::<2>();
+    decode_dpi_ranges(&params[1..15])
+}
+
+/// Decodes a big-endian DPI list, as used by both `0x2201` and `0x2202`.
+pub fn decode_dpi_ranges(list: &[u8]) -> CoreResult<(u32, u32, u32)> {
+    let mut raw_values = Vec::with_capacity(list.len() / 2);
+    let (pairs, _) = list.as_chunks::<2>();
     for &[hi, lo] in pairs {
         let val = u16::from_be_bytes([hi, lo]);
         if val == 0 {
@@ -582,6 +589,73 @@ pub fn polling_rate_to_ms(rate: PollingRateHz) -> CoreResult<u8> {
             actual: other.to_string(),
             expected: "125, 250, 500, or 1000 Hz (feature 0x8060)".to_owned(),
         }),
+    }
+}
+
+/// Rate indices of `ExtendedReportRate` (`0x8061`), slowest first.
+const EXTENDED_RATES: [PollingRateHz; 7] = [
+    PollingRateHz::Hz125,
+    PollingRateHz::Hz250,
+    PollingRateHz::Hz500,
+    PollingRateHz::Hz1000,
+    PollingRateHz::Hz2000,
+    PollingRateHz::Hz4000,
+    PollingRateHz::Hz8000,
+];
+
+/// Decodes the `0x8061` func `1` bitmask: bit `n` advertises rate index `n`.
+pub fn decode_extended_rate_mask(mask: u16) -> Vec<PollingRateHz> {
+    (0..)
+        .zip(EXTENDED_RATES)
+        .filter(|(bit, _)| mask & (1 << bit) != 0)
+        .map(|(_, rate)| rate)
+        .collect()
+}
+
+pub fn extended_rate_from_index(index: u8) -> CoreResult<PollingRateHz> {
+    EXTENDED_RATES
+        .get(usize::from(index))
+        .copied()
+        .ok_or_else(|| CoreError::Protocol(format!("unknown Logitech report rate index {index}")))
+}
+
+pub fn extended_rate_index(rate: PollingRateHz) -> u8 {
+    (0..)
+        .zip(EXTENDED_RATES)
+        .find(|(_, known)| *known == rate)
+        .map_or(0, |(index, _)| index)
+}
+
+/// Sensor settings that one `0x2202` func `5`/`6` call carries together.
+///
+/// `lod` stays raw: the reference projects number its levels from 0 on some profile formats and
+/// from 1 on others, so the driver only writes back the value it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedDpi {
+    pub x: u16,
+    pub y: u16,
+    pub lod: u8,
+}
+
+impl ExtendedDpi {
+    /// Decodes `[sensor, x, default_x, y, default_y, lod]`. Zero means "use the default".
+    pub fn decode(params: &[u8; 16]) -> Self {
+        let word = |at: usize| u16::from_be_bytes([params[at], params[at + 1]]);
+        let or_default = |at: usize| match word(at) {
+            0 => word(at + 2),
+            value => value,
+        };
+        Self {
+            x: or_default(1),
+            y: or_default(5),
+            lod: params[9],
+        }
+    }
+
+    pub const fn encode(self) -> [u8; 6] {
+        let [x_hi, x_lo] = self.x.to_be_bytes();
+        let [y_hi, y_lo] = self.y.to_be_bytes();
+        [0x00, x_hi, x_lo, y_hi, y_lo, self.lod]
     }
 }
 

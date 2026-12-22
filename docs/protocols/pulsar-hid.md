@@ -9,7 +9,7 @@
   - **Usage Page:** `0xFF02` (vendor configuration collection with 16-byte Report ID `0x08` input & output reports)
   - **Report ID:** `0x08`
   - **Fixed Packet Size (including Report ID):** **17 bytes** (`[0x08, cmd, status, addr_hi, addr_lo, len, payload[0..10], checksum]`)
-- **XS-1 Family** (Pulsar X3 series, wired PIDs `0x3404`, `0x3409`, `0x3410`; wireless PIDs `0x5402`, `0x5403`):
+- **XS-1 Family** (Pulsar X3 series, wired PIDs `0x3404`, `0x3409`, `0x3410`; wireless PIDs `0x5402`, `0x5403`, `0x5406`):
   - **Usage Page:** `0xFFFF`, **Usage ID:** `0x0001`
   - **Report ID:** `0x00`, **Fixed Packet Size:** 64 bytes with u16LE sum checksum of bytes `0..62` at bytes `62..63`.
 
@@ -79,6 +79,20 @@ Each DPI stage occupies 4 bytes `[low, low, flags, csum]` at `12 + stage * 4`:
 | `171` | `1 + 1` | Motion Sync | `0` = off, `1` = on |
 | `175` | `1 + 1` | Angle Snapping | `0` = off, `1` = on |
 | `177` | `1 + 1` | Ripple Control | `0` = off, `1` = on |
+
+### XS-1 Commands (`crates/drivers/driver-pulsar/src/xs1.rs`)
+
+Command bytes start at packet byte 1. The mouse does not acknowledge a write, so the driver reads each setting back. Not tested on a real mouse by AgnoPeriph.
+
+| Setting | Read | Reply | Write |
+| --- | --- | --- | --- |
+| Firmware | `01 87 04` | bytes 7 and 6 | none |
+| DPI | `05 82 05` | X at 7..9, Y at 9..11 (u16LE) | `05 02 05 00 00 01 x x y y` |
+| Lift-off | `07 82 03` | byte 8: `07` low, `0A` medium, `14` high | `07 02 03 00 00 01 02 code` |
+| Ripple / angle / Motion Sync | `07 83 02` / `07 84 02` / `07 85 02` | byte 7 | `07 03/04/05 02 00 00 01 v` |
+| Debounce | `04 83 03` | byte 7 (ms) | `04 03 03 00 00 01 ms` |
+| Battery | `08 81 01` | byte 6 (percent) | none |
+| Report rate | `08 85 03` | byte 7: `F0`=125, `78`=250, `3C`=500, `1E`=1000, `0F`=2000, `08`=4000, `04`=8000 | none (read-only) |
 
 ## 5. Evidence Sources
 - `OpenMouse-Project/mouse-protocol` (`src/pulsar/index.ts`, `src/drivers/pulsar/pulsar-hid.ts`): Hardware-verified on Pulsar X2 CrazyLight (`VID 0x3710`, `CID 0x57`, `MID 0x04`) against `bbb.pulsar.gg`.

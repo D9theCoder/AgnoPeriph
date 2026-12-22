@@ -481,23 +481,8 @@ pub fn atk_mouse_validator() -> FixedReportValidator {
 
 /// Encodes a 17-byte TX report `[0x08, payload[16]]` with computed trailing checksum.
 pub fn encode_frame(cmd_id: u8, address: u16, data: &[u8]) -> CoreResult<[u8; ATK_MOUSE_TX_LEN]> {
-    if data.len() > ATK_MOUSE_MAX_CHUNK {
-        return Err(CoreError::OutOfRange {
-            field: "atk_mouse_data_len",
-            actual: data.len().to_string(),
-            expected: format!("0..={ATK_MOUSE_MAX_CHUNK}"),
-        });
-    }
-    let mut tx = [0u8; ATK_MOUSE_TX_LEN];
-    tx[0] = ATK_MOUSE_REPORT_ID;
-    tx[1] = cmd_id;
-    let [hi, lo] = address.to_be_bytes();
-    tx[3] = hi;
-    tx[4] = lo;
-    tx[5] = u8::try_from(data.len()).unwrap_or(0);
-    tx[6..6 + data.len()].copy_from_slice(data);
-    tx[16] = frame_checksum(&tx[1..16]);
-    Ok(tx)
+    let len = u8::try_from(data.len()).unwrap_or(u8::MAX);
+    agnoperiph_driver_compx::protocol::encode_frame(cmd_id, address, len, data)
 }
 
 /// Encodes a read-EEPROM request for `address` and `len` (`1..=10`).
@@ -509,15 +494,7 @@ pub fn encode_read_eeprom(address: u16, len: u8) -> CoreResult<[u8; ATK_MOUSE_TX
             expected: format!("1..={ATK_MOUSE_MAX_CHUNK}"),
         });
     }
-    let mut tx = [0u8; ATK_MOUSE_TX_LEN];
-    tx[0] = ATK_MOUSE_REPORT_ID;
-    tx[1] = cmd::READ_EEPROM;
-    let [hi, lo] = address.to_be_bytes();
-    tx[3] = hi;
-    tx[4] = lo;
-    tx[5] = len;
-    tx[16] = frame_checksum(&tx[1..16]);
-    Ok(tx)
+    agnoperiph_driver_compx::protocol::encode_frame(cmd::READ_EEPROM, address, len, &[])
 }
 
 /// Encodes a 2-byte scalar `[value, (0x55 - value) & 0xFF]` write to EEPROM.

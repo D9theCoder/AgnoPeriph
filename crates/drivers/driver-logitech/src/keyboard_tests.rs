@@ -52,8 +52,10 @@ fn keyboard_mock(rate_mask: Option<u8>, present: &[u16]) -> MockHidTransport {
         }
         None => mock.push_input_response(reply(0x00, 0, &[0x00])),
     }
-    // 0x8100 absent
-    mock.push_input_response(reply(0x00, 0, &[0x00]));
+    // 0x2202, 0x8100 absent
+    for _ in 0..2 {
+        mock.push_input_response(reply(0x00, 0, &[0x00]));
+    }
     for feature_id in feature::KEYBOARD_PROBE_ORDER {
         let idx = if present.contains(&feature_id) {
             index_of(feature_id)
@@ -482,7 +484,7 @@ fn keyboard_probe_tolerates_error_frames_and_stops_on_timeout() {
     );
     let mut mock = MockHidTransport::new(desc);
     mock.push_input_response(reply(0x00, 1, &[0x04, 0x02, 0x5A]));
-    for _ in 0..8 {
+    for _ in 0..9 {
         mock.push_input_response(reply(0x00, 0, &[0x00]));
     }
     // 0x8071 answered with a HID++ 2.0 error frame (invalid argument)

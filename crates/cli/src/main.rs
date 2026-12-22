@@ -10,17 +10,23 @@ use agnoperiph_core::{
     PollingRateHz, ProfileSlot, ProfileSnapshot, RapidTriggerConfig, RgbSnapshot,
     TravelHundredthsMm,
 };
+use agnoperiph_driver_asus::AsusDevice;
 use agnoperiph_driver_atk::AtkDevice;
+use agnoperiph_driver_compx::CompxDevice;
 use agnoperiph_driver_endgame_gear::EndgameGearDevice;
 use agnoperiph_driver_finalmouse::FinalmouseDevice;
+use agnoperiph_driver_hyperx::HyperxDevice;
 use agnoperiph_driver_lamzu::LamzuAtlantisDevice;
 use agnoperiph_driver_logitech::LogitechHidppDevice;
 use agnoperiph_driver_mchose::MchoseDevice;
 use agnoperiph_driver_pulsar::PulsarDevice;
+use agnoperiph_driver_pulsar::xs1::PulsarXs1Device;
 use agnoperiph_driver_razer::RazerDevice;
+use agnoperiph_driver_vaxee::VaxeeDevice;
 use agnoperiph_driver_via::ViaKeyboardDevice;
 use agnoperiph_driver_wlmouse::WLmouseDevice;
 use agnoperiph_driver_wooting::WootingDevice;
+use agnoperiph_driver_xvi::XviDevice;
 use agnoperiph_transport::{
     HidDeviceDescriptor, HidEnumerator, HidTransport, HidapiEnumerator, NoOpPacketSink, PacketSink,
     TracingPacketSink,
@@ -251,6 +257,12 @@ fn build_registry() -> DeviceRegistry {
     registry.register_driver(agnoperiph_driver_endgame_gear::driver_descriptor());
     registry.register_driver(agnoperiph_driver_wooting::driver_descriptor());
     registry.register_driver(agnoperiph_driver_via::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_pulsar::xs1::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_compx::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_xvi::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_asus::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_hyperx::driver_descriptor());
+    registry.register_driver(agnoperiph_driver_vaxee::driver_descriptor());
     registry
 }
 
@@ -429,6 +441,36 @@ fn open_matched_driver(
         "qmk-via" => {
             let dev = ViaKeyboardDevice::open(wrapped, dry_run, Some(sink))
                 .context("failed to probe QMK/VIA keyboard")?;
+            Ok(Box::new(dev))
+        }
+        agnoperiph_driver_asus::DRIVER_ID => {
+            let dev = AsusDevice::open(wrapped, dry_run, Some(sink))
+                .context("failed to probe ASUS mouse")?;
+            Ok(Box::new(dev))
+        }
+        agnoperiph_driver_compx::DRIVER_ID => {
+            let dev = CompxDevice::open(wrapped, dry_run, Some(sink))
+                .context("failed to probe CompX mouse")?;
+            Ok(Box::new(dev))
+        }
+        agnoperiph_driver_hyperx::DRIVER_ID => {
+            let dev = HyperxDevice::open(wrapped, dry_run, Some(sink))
+                .context("failed to probe HyperX mouse")?;
+            Ok(Box::new(dev))
+        }
+        agnoperiph_driver_vaxee::DRIVER_ID => {
+            let dev = VaxeeDevice::open(wrapped, dry_run, Some(sink))
+                .context("failed to probe VAXEE mouse")?;
+            Ok(Box::new(dev))
+        }
+        agnoperiph_driver_xvi::DRIVER_ID => {
+            let dev = XviDevice::open(wrapped, dry_run, Some(sink))
+                .context("failed to probe XVI mouse")?;
+            Ok(Box::new(dev))
+        }
+        agnoperiph_driver_pulsar::xs1::DRIVER_ID => {
+            let dev = PulsarXs1Device::open(wrapped, dry_run, Some(sink))
+                .context("failed to probe Pulsar XS-1 mouse")?;
             Ok(Box::new(dev))
         }
         other => bail!("unsupported driver id '{other}'"),
@@ -915,9 +957,37 @@ mod tests {
     }
 
     #[test]
+    fn no_two_drivers_claim_the_same_interface_equally() {
+        let registry = build_registry();
+        let rules: Vec<_> = registry
+            .drivers()
+            .iter()
+            .flat_map(|driver| {
+                driver
+                    .rules
+                    .iter()
+                    .map(move |rule| (&driver.driver_id, rule))
+            })
+            .collect();
+        for (ix, (id, rule)) in rules.iter().enumerate() {
+            let Some(pid) = rule.pid else { continue };
+            for (other_id, other) in rules[..ix].iter().filter(|(other, _)| other != id) {
+                let is_same_interface = (other.vid, other.pid) == (rule.vid, Some(pid))
+                    && (other.usage_page, other.usage_id, other.interface_number)
+                        == (rule.usage_page, rule.usage_id, rule.interface_number);
+                assert!(
+                    !is_same_interface,
+                    "{id} and {other_id} both claim {:04X}:{pid:04X}",
+                    rule.vid
+                );
+            }
+        }
+    }
+
+    #[test]
     fn registry_registers_all_vendor_drivers() {
         let registry = build_registry();
-        assert_eq!(registry.drivers().len(), 11);
+        assert_eq!(registry.drivers().len(), 17);
         assert!(
             registry
                 .drivers()

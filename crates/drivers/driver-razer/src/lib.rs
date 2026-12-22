@@ -20,15 +20,16 @@ use crate::protocol::{
     RAZER_DPI_STEP, RAZER_HID_BUFFER_LEN, RAZER_MAX_DPI_STAGES, RAZER_MIN_DPI, RAZER_PRODUCTS,
     RAZER_REPORT_ID, RAZER_USAGE_ID_MOUSE, RAZER_USAGE_PAGE_MOUSE, RAZER_VID, RazerCommand,
     RazerLightingFamily, RazerProductProfile, RazerReply, TX_1F, cmd_read_battery,
-    cmd_read_charging, cmd_read_dpi, cmd_read_dpi_stages, cmd_read_extended_brightness,
-    cmd_read_firmware, cmd_read_lift_off, cmd_read_polling_extended, cmd_read_polling_legacy,
-    cmd_read_serial, cmd_read_standard_brightness, cmd_set_dpi, cmd_set_dpi_stages,
-    cmd_set_extended_brightness, cmd_set_extended_effect, cmd_set_polling_extended,
-    cmd_set_polling_legacy, cmd_set_standard_brightness, cmd_set_standard_effect,
-    cmd_set_tracking_distance, decode_battery, decode_brightness_percent, decode_dpi_stages,
-    decode_dpi_xy, decode_firmware, decode_lift_off, decode_polling_extended,
-    decode_polling_legacy, decode_response, decode_serial, default_static_color, encode_request,
-    led, lookup_product, razer_validator, supported_rates_for,
+    cmd_read_charging, cmd_read_dpi, cmd_read_dpi_stages, cmd_read_dpi_stages_v4,
+    cmd_read_extended_brightness, cmd_read_firmware, cmd_read_lift_off, cmd_read_polling_extended,
+    cmd_read_polling_legacy, cmd_read_serial, cmd_read_standard_brightness, cmd_set_dpi,
+    cmd_set_dpi_stages, cmd_set_dpi_stages_v4, cmd_set_extended_brightness,
+    cmd_set_extended_effect, cmd_set_polling_extended, cmd_set_polling_legacy,
+    cmd_set_standard_brightness, cmd_set_standard_effect, cmd_set_tracking_distance,
+    decode_battery, decode_brightness_percent, decode_dpi_stages, decode_dpi_xy, decode_firmware,
+    decode_lift_off, decode_polling_extended, decode_polling_legacy, decode_response,
+    decode_serial, default_static_color, encode_request, led, lookup_product, razer_validator,
+    supported_rates_for,
 };
 
 const MAX_EXCHANGE_ATTEMPTS: usize = 4;
@@ -233,9 +234,29 @@ impl<T: HidTransport> RazerDevice<T> {
         )))
     }
 
+    fn read_stages_command(&self) -> RazerCommand {
+        if self.profile.is_viper_v4() {
+            cmd_read_dpi_stages_v4()
+        } else {
+            cmd_read_dpi_stages(self.profile.dpi_storage)
+        }
+    }
+
+    fn write_stages_command(&self, stages: &[DpiStage], active_ix: u8) -> CoreResult<RazerCommand> {
+        if self.profile.is_viper_v4() {
+            cmd_set_dpi_stages_v4(stages, active_ix)
+        } else {
+            cmd_set_dpi_stages(stages, active_ix, self.profile.dpi_storage)
+        }
+    }
+
     fn read_polling_rate(&mut self) -> CoreResult<PollingRateHz> {
+        if self.profile.is_viper_v4() {
+            let args = self.exchange(&cmd_read_polling_extended(0x01), None)?;
+            return decode_polling_extended(&args);
+        }
         if self.profile.high_rate_polling {
-            if let Ok(args) = self.exchange(&cmd_read_polling_extended(), None)
+            if let Ok(args) = self.exchange(&cmd_read_polling_extended(0x00), None)
                 && let Ok(rate) = decode_polling_extended(&args)
             {
                 return Ok(rate);
@@ -248,7 +269,7 @@ impl<T: HidTransport> RazerDevice<T> {
             {
                 return Ok(rate);
             }
-            let args = self.exchange(&cmd_read_polling_extended(), None)?;
+            let args = self.exchange(&cmd_read_polling_extended(0x00), None)?;
             decode_polling_extended(&args)
         }
     }
@@ -359,7 +380,7 @@ impl<T: HidTransport> PointerDevice for RazerDevice<T> {
 
     fn read_pointer_state(&mut self) -> CoreResult<PointerSnapshot> {
         let (active_stage, stages) = if let Ok(args) =
-            self.exchange(&cmd_read_dpi_stages(self.profile.dpi_storage), None)
+            self.exchange(&self.read_stages_command(), None)
             && let Ok(decoded) = decode_dpi_stages(&args)
         {
             decoded
@@ -388,7 +409,7 @@ impl<T: HidTransport> PointerDevice for RazerDevice<T> {
 
     fn set_dpi_stages(&mut self, stages: &[DpiStage], active_ix: u8) -> CoreResult<()> {
         self.pointer_caps.validate_dpi_stages(stages, active_ix)?;
-        let cmd = cmd_set_dpi_stages(stages, active_ix, self.profile.dpi_storage)?;
+        let cmd = self.write_stages_command(stages, active_ix)?;
         match self.exchange(&cmd, None) {
             Ok(_) => Ok(()),
             Err(CoreError::UnsupportedCapability(_)) => {
@@ -404,7 +425,7 @@ impl<T: HidTransport> PointerDevice for RazerDevice<T> {
     }
 
     fn set_active_dpi_stage(&mut self, stage_ix: u8) -> CoreResult<()> {
-        let args = self.exchange(&cmd_read_dpi_stages(self.profile.dpi_storage), None)?;
+        let args = self.exchange(&self.read_stages_command(), None)?;
         let (_, stages) = decode_dpi_stages(&args)?;
         if usize::from(stage_ix) >= stages.len() {
             return Err(CoreError::OutOfRange {
@@ -413,14 +434,16 @@ impl<T: HidTransport> PointerDevice for RazerDevice<T> {
                 expected: format!("0..{}", stages.len()),
             });
         }
-        let cmd = cmd_set_dpi_stages(&stages, stage_ix, self.profile.dpi_storage)?;
+        let cmd = self.write_stages_command(&stages, stage_ix)?;
         self.exchange(&cmd, None)?;
         Ok(())
     }
 
     fn set_polling_rate(&mut self, rate: PollingRateHz) -> CoreResult<()> {
         self.pointer_caps.validate_polling_rate(rate)?;
-        if self.profile.high_rate_polling {
+        if self.profile.is_viper_v4() {
+            self.exchange(&cmd_set_polling_extended(rate, 0x01)?, None)?;
+        } else if self.profile.high_rate_polling {
             self.exchange(&cmd_set_polling_extended(rate, 0x00)?, None)?;
             if let Some(commit_tx) = self.profile.extended_polling_commit_tx {
                 self.exchange(&cmd_set_polling_extended(rate, 0x01)?, Some(commit_tx))?;
@@ -661,5 +684,155 @@ mod tests {
             Brightness::new(75).unwrap(),
         )
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod virtual_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use agnoperiph_transport::conformance::{call_every_setter, check_pointer_round_trip};
+    use agnoperiph_transport::{
+        HidDeviceDescriptor, ReportKind, VirtualFirmware, VirtualHidDevice, VirtualReply,
+    };
+
+    use crate::protocol::{RAZER_PACKET_LEN, compute_checksum};
+
+    /// Razer firmware: 80 argument bytes per `(class, command)`, one transaction id per model.
+    struct RazerFirmware {
+        profile: RazerProductProfile,
+        arguments: BTreeMap<[u8; 2], [u8; 80]>,
+        busy_replies: usize,
+    }
+
+    impl RazerFirmware {
+        fn new(profile: RazerProductProfile) -> Self {
+            let mut stages = [0u8; 80];
+            stages[..17].copy_from_slice(&[
+                1, 2, 2, 0, 0x03, 0x20, 0x03, 0x20, 0, 0, 1, 0x06, 0x40, 0x06, 0x40, 0, 0,
+            ]);
+            let filled = |bytes: &[u8]| {
+                let mut arguments = [0u8; 80];
+                arguments[..bytes.len()].copy_from_slice(bytes);
+                arguments
+            };
+            let mut arguments = BTreeMap::from([
+                ([0x00, 0x01], filled(&[1, 7])),
+                ([0x00, 0x02], filled(b"VIRTUAL")),
+                ([0x04, 0x06], stages),
+                ([0x07, 0x00], filled(&[0, 200])),
+                ([0x07, 0x04], filled(&[0, 0])),
+                ([0x0B, 0x0B], filled(&[0, 4, 1, 1])),
+            ]);
+            // Each model answers only the polling command that its catalogue entry names.
+            if profile.high_rate_polling {
+                arguments.insert([0x00, 0x40], filled(&[0, 8]));
+            } else {
+                arguments.insert([0x00, 0x05], filled(&[1]));
+            }
+            Self {
+                profile,
+                arguments,
+                busy_replies: 0,
+            }
+        }
+    }
+
+    impl VirtualFirmware for RazerFirmware {
+        fn handle(&mut self, kind: ReportKind, report: &[u8]) -> Vec<VirtualReply> {
+            assert_eq!(kind, ReportKind::Feature);
+            let mut packet = report[1..].to_vec();
+            // Writing the extended rate is the one exchange that ends with a second transaction id.
+            assert!(packet[1] == self.profile.transaction_id || packet[6..8] == [0x00, 0x40]);
+            let is_read = packet[7] & 0x80 != 0;
+            let mut key = [packet[6], packet[7] & 0x7F];
+            let is_lift_off_read = key == [0x0B, 0x05];
+            if is_lift_off_read {
+                key = [0x0B, 0x0B];
+            }
+            packet[0] = 0x05;
+            if let Some(stored) = self.arguments.get_mut(&key) {
+                packet[0] = 0x02;
+                let size = usize::from(packet[5]);
+                if !is_read {
+                    stored[..size].copy_from_slice(&packet[8..8 + size]);
+                } else if is_lift_off_read {
+                    packet[10] = stored[3];
+                } else {
+                    packet[8..8 + size].copy_from_slice(&stored[..size]);
+                }
+            }
+            packet[88] = compute_checksum(&packet);
+            assert_eq!(packet.len(), RAZER_PACKET_LEN);
+            let mut busy = packet.clone();
+            busy[0] = 0x01;
+            busy[88] = compute_checksum(&busy);
+            let mut replies = vec![busy; self.busy_replies];
+            replies.push(packet);
+            replies
+                .into_iter()
+                .map(|packet| VirtualReply::Feature([&[0][..], &packet].concat()))
+                .collect()
+        }
+    }
+
+    fn virtual_mouse(profile: RazerProductProfile) -> VirtualHidDevice<RazerFirmware> {
+        VirtualHidDevice::new(
+            HidDeviceDescriptor::new(RAZER_VID, profile.pid, 1, 2, 0, "virtual://razer"),
+            RazerFirmware::new(profile),
+        )
+    }
+
+    #[test]
+    fn every_catalogued_mouse_keeps_what_the_driver_writes() {
+        for &profile in RAZER_PRODUCTS {
+            let mut mouse = virtual_mouse(profile);
+            mouse.firmware_mut().busy_replies = 2;
+            let mut device = RazerDevice::open(mouse, false, None)
+                .unwrap_or_else(|err| panic!("{}: {err}", profile.model_name));
+            assert_eq!(device.as_battery().is_some(), profile.has_battery);
+            check_pointer_round_trip(&mut device);
+        }
+    }
+
+    #[test]
+    fn product_ids_are_unique() {
+        for (ix, profile) in RAZER_PRODUCTS.iter().enumerate() {
+            let is_repeated = RAZER_PRODUCTS[..ix].iter().any(|p| p.pid == profile.pid);
+            assert!(!is_repeated, "0x{:04X} is listed twice", profile.pid);
+        }
+    }
+
+    #[test]
+    fn viper_v4_pro_uses_its_own_stage_and_polling_frames() {
+        let profile = lookup_product(0x00E6).unwrap();
+        let mut device = RazerDevice::open(virtual_mouse(profile), false, None).unwrap();
+        let state = device.read_pointer_state().unwrap();
+        device.set_dpi_stages(&state.dpi_stages, 0).unwrap();
+        device.set_polling_rate(PollingRateHz::Hz8000).unwrap();
+        let sent = device.transport().inner().sent_reports();
+        let frame = |class, command| {
+            let found = sent.iter().find(|r| r.bytes[7..9] == [class, command]);
+            &found.unwrap().bytes
+        };
+        assert_eq!(frame(0x04, 0x86)[6], 80);
+        // Three header bytes and seven bytes for each of the two stages.
+        assert_eq!(frame(0x04, 0x06)[6], 17);
+        assert_eq!(frame(0x04, 0x06)[9..12], [1, 1, 2]);
+        assert_eq!(frame(0x00, 0xC0)[9], 1);
+        assert_eq!(frame(0x00, 0x40)[9..11], [1, 1]);
+    }
+
+    #[test]
+    fn dry_run_logs_writes_without_sending_them() {
+        for pid in [0x00E6, 0x00C1, 0x0084] {
+            let profile = lookup_product(pid).unwrap();
+            let mut device = RazerDevice::open(virtual_mouse(profile), true, None).unwrap();
+            let state = device.read_pointer_state().unwrap();
+            call_every_setter(&mut device, &state).unwrap();
+            let sent = device.transport().inner().sent_reports();
+            assert!(sent.iter().all(|report| report.bytes[8] & 0x80 != 0));
+        }
     }
 }

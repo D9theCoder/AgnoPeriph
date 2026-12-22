@@ -49,6 +49,8 @@ Long  Report (20 bytes): [0x11, dev_index, feat_idx, (func << 4) | sw_id, p0..p1
 | `0x40A3` | `K375sFnInversion` | `0` | `[host_ix]` (`0xFF`=current) | `[host_ix, state, default_state, caps]` |
 | `0x4522` | `DisableKeysByUsage` | `0` | `[]` | `[max_usages]` (Game Mode / key-lock capacity) |
 | `0x8060` | `ReportRate` | `0` / `1` | `[]` | Bitmask (bit `ms-1` for `1..=8 ms`) / `[current_ms]` |
+| `0x2202` | `ExtendedAdjustableDPI` | `1` / `2` / `5` | `[sensor]` / `[sensor, axis, page]` / `[sensor]` | Capabilities (`p[2]`) / 13 bytes of the DPI range list per page, from `p[3]` / `[sensor, x, default_x, y, default_y, lod]` (zero = default) |
+| `0x8061` | `ExtendedReportRate` | `1` / `2` | `[]` | Bitmask, bit 0 = 125 Hz to bit 6 = 8000 Hz / current rate index |
 | `0x8070` | `ColorLEDEffects` | `0` / `1` / `2` / `14` | `[]` / `[zone]` / `[zone, ord]` / `[zone]` | Info (`p[0]=zone_count`, `p[3..5]&1`=readback) / Zone info (`p[1..3]=loc`, `p[3]=eff_count`) / Effect info (`p[2..4]=eff_id`, `p[6..8]=period`) / Active RAM effect (`[zone, ord, p0..p9]`) |
 | `0x8071` | `RGBEffects` | `0` | `[0xFF, 0xFF]` / `[cl, 0xFF]` / `[cl, ord]` | Cluster count (`p[2]`) / Cluster info (`p[2..4]=loc`, `p[4]=eff_count`) / Effect info (`p[2..4]=eff_id`, `p[6..8]=period`) |
 | `0x8100` | `OnboardProfiles` | `0` / `2` / `4` / `5` | `[]` / `[]` / `[]` / `[mem_type, page, off_hi, off_lo]` | Info (`r[3]=profile_count`, `r[4]=profile_count_oob`, `r[7..9]=sector_size`) / `[mode]` (`1`=Onboard, `2`=Host) / `[active_mem_type, active_page]` / 16 bytes of sector memory (`0x0000` writeable directory or `0x0100` ROM directory: 4-byte `[mem_type, page, enabled, reserved]` entries terminated by `0xFFFF`) |
@@ -59,6 +61,8 @@ Long  Report (20 bytes): [0x11, dev_index, feat_idx, (func << 4) | sw_id, p0..p1
 | --- | --- | --- | --- | --- |
 | `0x1B04` | `ReprogControlsV4.SetReporting` | `3` | `[cid_hi, cid_lo, 0x00, target_hi, target_lo]` | Remaps a reprogrammable control to a legal `target` CID (`0x0000` restores default) |
 | `0x2201` | `AdjustableDPI.SetSensorDpi` | `3` | `[sensor, dpi_hi, dpi_lo]` | Sets live sensor DPI |
+| `0x2202` | `ExtendedAdjustableDPI.SetSensorDpi` | `6` | `[sensor, x_hi, x_lo, y_hi, y_lo, lod]` | Sets live DPI. The driver writes back the lift-off byte it read, because the references disagree on its codes |
+| `0x8061` | `ExtendedReportRate.SetReportRate` | `3` | `[index]` | Sets the live rate. An onboard profile can override it, so the driver reads it back |
 | `0x40A0` | `FnInversion.SetState` | `1` | `[state]` | Sets Fn-key inversion (`0`=Off, `1`=On) |
 | `0x40A2` | `NewFnInversion.SetState` | `1` | `[state]` | Sets global Fn-key inversion (`0`=Off, `1`=On) |
 | `0x40A3` | `K375sFnInversion.SetState` | `1` | `[host_ix, state]` | Sets per-host Fn-key inversion (`host_ix = 0xFF` for current host) |
@@ -75,6 +79,7 @@ Long  Report (20 bytes): [0x11, dev_index, feat_idx, (func << 4) | sw_id, p0..p1
 - **`0x4522` `DisableKeysByUsage`:** No readback command exists in HID++ 2.0; if `fn 0` reports capacity `0`, drivers cap requests at 16 usages (one Long HID++ payload).
 
 ## 5. Evidence Sources
+- `0x2202` / `0x8061`: `OpenMouse-Project/mouse-protocol` (`src/logitech/dpi.ts`, `src/logitech/index.ts`), Solaar and `libratbag` (`src/hidpp20.c`). Tested against a simulated Superlight 2 only.
 - `Gianlz/pxmouse` (`hidpp.py` lines 13–242): `SHORT=0x10`, `LONG=0x11`, feature IDs, `dpi_list` step-marker decoding (`v >> 13 == 0b111`), `rate_list` bitmask, `OnboardProfiles` functions `0..4`.
 - `qu1ncky/BatteryTray` (`src/providers/logitech.rs`): Windows split short/long collection behavior, webcam PID exclusion `0x0800..=0x09FF`, `UnifiedBattery` (`0x1004`), `BatteryStatus` (`0x1000`), `BatteryVoltage` (`0x1001`) + Solaar 13-point mV-to-percentage discharge curve.
 - `pwr-Solaar/Solaar` (`lib/logitech_receiver/hidpp20.py`, `hidpp20_constants.py`, `special_keys.py`, `settings_templates.py`, `settings.py`), `libratbag/libratbag` (`src/hidpp20.h`, `src/hidpp20.c`), `OpenMouse-Project/keyboard-protocol` (`src/logitech/index.ts`, `controls.ts`, `src/drivers/logitech/hid.ts`), and `OpenLogi` (`x40a0`, `x40a2`, `x40a3`, `x4522`): keyboard features `0x8070`, `0x8071`, `0x40A0`, `0x40A2`, `0x40A3`, `0x4522`, and `0x1B04`.

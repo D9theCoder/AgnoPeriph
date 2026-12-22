@@ -128,24 +128,7 @@ impl PulsarHandshakeInfo {
     }
 }
 
-/// Computes the `0x55`-sum checksum byte: `(0x55 - sum(bytes)) & 0xFF`.
-pub fn compute_checksum(bytes: &[u8]) -> u8 {
-    let sum = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-    0x55u8.wrapping_sub(sum)
-}
-
-/// Returns `true` if `sum(bytes) & 0xFF == 0x55`.
-pub fn is_checksum_valid(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0x55
-}
-
-/// Appends the trailing `0x55`-sum checksum byte to a flash field.
-pub fn seal_field(values: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() + 1);
-    out.extend_from_slice(values);
-    out.push(compute_checksum(values));
-    out
-}
+pub use agnoperiph_driver_compx::protocol::{compute_checksum, is_checksum_valid, seal_field};
 
 /// Encodes a 17-byte Pulsar Report-8 packet.
 pub fn encode_request(
@@ -153,24 +136,8 @@ pub fn encode_request(
     address: u16,
     payload: &[u8],
 ) -> CoreResult<[u8; PULSAR_PACKET_LEN]> {
-    if payload.len() > PULSAR_MAX_PAYLOAD {
-        return Err(CoreError::OutOfRange {
-            field: "pulsar_payload_len",
-            actual: payload.len().to_string(),
-            expected: format!("0..={PULSAR_MAX_PAYLOAD}"),
-        });
-    }
-    let mut pkt = [0u8; PULSAR_PACKET_LEN];
-    pkt[0] = PULSAR_REPORT_ID;
-    pkt[1] = cmd as u8;
-    pkt[2] = 0x00;
-    let [hi, lo] = address.to_be_bytes();
-    pkt[3] = hi;
-    pkt[4] = lo;
-    pkt[5] = u8::try_from(payload.len()).unwrap_or(0);
-    pkt[6..6 + payload.len()].copy_from_slice(payload);
-    pkt[16] = compute_checksum(&pkt[..16]);
-    Ok(pkt)
+    let len = u8::try_from(payload.len()).unwrap_or(u8::MAX);
+    agnoperiph_driver_compx::protocol::encode_frame(cmd as u8, address, len, payload)
 }
 
 /// Strict pre-transmission validator for Pulsar 17-byte Report-8 frames.

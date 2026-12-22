@@ -81,6 +81,64 @@ pub struct RazerProductProfile {
     pub vendor_control_interface: bool,
 }
 
+impl RazerProductProfile {
+    const fn with_battery(mut self) -> Self {
+        self.has_battery = true;
+        self
+    }
+
+    /// Polling goes through `0x00/0x40`, which also covers rates above 1000 Hz.
+    const fn with_extended_polling(mut self, max_hz: u16) -> Self {
+        self.high_rate_polling = true;
+        self.max_polling_hz = max_hz;
+        self
+    }
+
+    const fn with_vendor_interface(mut self) -> Self {
+        self.vendor_control_interface = true;
+        self
+    }
+
+    /// Viper V4 Pro firmware sizes the stage table differently and has one polling selector.
+    pub const fn is_viper_v4(&self) -> bool {
+        matches!(self.pid, 0x00E5 | 0x00E6)
+    }
+}
+
+const fn wired(
+    pid: u16,
+    model_name: &'static str,
+    transaction_id: u8,
+    max_dpi: u32,
+) -> RazerProductProfile {
+    RazerProductProfile {
+        pid,
+        model_name,
+        connection: ConnectionKind::WiredUsb,
+        transaction_id,
+        max_dpi,
+        has_battery: false,
+        high_rate_polling: false,
+        max_polling_hz: 1000,
+        extended_polling_commit_tx: None,
+        supports_lift_off: false,
+        dpi_storage: RAZER_STORAGE_VARSTORE,
+        lighting: RazerLightingFamily::None,
+        vendor_control_interface: false,
+    }
+}
+
+const fn receiver(
+    pid: u16,
+    model_name: &'static str,
+    transaction_id: u8,
+    max_dpi: u32,
+) -> RazerProductProfile {
+    let mut profile = wired(pid, model_name, transaction_id, max_dpi).with_battery();
+    profile.connection = ConnectionKind::WirelessDongle24Ghz;
+    profile
+}
+
 /// Audited Razer mouse & HyperSpeed/HyperPolling receiver catalog.
 pub const RAZER_PRODUCTS: &[RazerProductProfile] = &[
     RazerProductProfile {
@@ -458,6 +516,189 @@ pub const RAZER_PRODUCTS: &[RazerProductProfile] = &[
         lighting: RazerLightingFamily::StandardMatrix,
         vendor_control_interface: true,
     },
+    // Unverified models: battery, DPI stages and polling only, no lighting or lift-off.
+    wired(0x0015, "Razer Naga", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x001F, "Razer Naga Epic", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x0020, "Razer Abyssus 1800", TX_FF, 1_800).with_vendor_interface(),
+    wired(0x0024, "Razer Mamba 2012", TX_FF, 8_200).with_vendor_interface(),
+    receiver(0x0025, "Razer Mamba 2012 (Receiver)", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x002E, "Razer Naga 2012", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x002F, "Razer Imperator 2012", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x0032, "Razer Ouroboros 2012", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x0034, "Razer Taipan", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x0036, "Razer Naga Hex (Red)", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x0037, "Razer DeathAdder 2013", TX_FF, 6_400).with_vendor_interface(),
+    wired(0x0038, "Razer DeathAdder 1800", TX_FF, 1_800).with_vendor_interface(),
+    receiver(0x0039, "Razer Orochi 2013 (Receiver)", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x003E, "Razer Naga Epic Chroma", TX_FF, 16_000).with_vendor_interface(),
+    receiver(0x003F, "Razer Naga Epic Chroma (Receiver)", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x0040, "Razer Naga 2014", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x0041, "Razer Naga Hex", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x0042, "Razer Abyssus 2014", TX_FF, 1_800).with_vendor_interface(),
+    wired(0x0043, "Razer DeathAdder Chroma", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x0044, "Razer Mamba", TX_FF, 16_000).with_vendor_interface(),
+    receiver(0x0045, "Razer Mamba (Receiver)", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x0046, "Razer Mamba Tournament Edition", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x0048, "Razer Orochi", TX_FF, 8_200).with_vendor_interface(),
+    wired(0x004F, "Razer DeathAdder 2000", TX_FF, 2_000).with_vendor_interface(),
+    wired(0x0050, "Razer Naga Hex V2", TX_3F, 16_000).with_vendor_interface(),
+    wired(0x0053, "Razer Naga Chroma", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x0054, "Razer DeathAdder 3500", TX_FF, 3_500).with_vendor_interface(),
+    wired(0x0059, "Razer Lancehead", TX_3F, 16_000).with_vendor_interface(),
+    receiver(0x005A, "Razer Lancehead (Receiver)", TX_3F, 16_000).with_vendor_interface(),
+    wired(0x005B, "Razer Abyssus V2", TX_FF, 5_000).with_vendor_interface(),
+    wired(0x005C, "Razer DeathAdder Elite", TX_3F, 16_000).with_vendor_interface(),
+    wired(0x005E, "Razer Abyssus 2000", TX_FF, 2_000).with_vendor_interface(),
+    wired(0x005F, "Razer DeathAdder 2000 (Alt)", TX_FF, 2_000).with_vendor_interface(),
+    wired(0x0060, "Razer Lancehead Tournament Edition", TX_3F, 16_000).with_vendor_interface(),
+    receiver(0x0062, "Razer Atheris (Receiver)", TX_1F, 7_200).with_vendor_interface(),
+    wired(0x0064, "Razer Basilisk", TX_3F, 16_000).with_vendor_interface(),
+    wired(0x0065, "Razer Basilisk Essential", TX_3F, 6_400).with_vendor_interface(),
+    wired(0x0067, "Razer Naga Trinity", TX_FF, 16_000).with_vendor_interface(),
+    wired(0x006A, "Razer Abyssus Elite (D.Va Edition)", TX_FF, 7_200).with_vendor_interface(),
+    wired(0x006B, "Razer Abyssus Essential", TX_FF, 7_200).with_vendor_interface(),
+    wired(0x006C, "Razer Mamba Elite", TX_1F, 16_000).with_vendor_interface(),
+    receiver(0x006F, "Razer Lancehead Wireless (Receiver)", TX_3F, 16_000),
+    wired(0x0070, "Razer Lancehead Wireless (Wired)", TX_3F, 16_000).with_battery(),
+    wired(
+        0x0071,
+        "Razer DeathAdder Essential White Edition",
+        TX_3F,
+        6_400,
+    )
+    .with_vendor_interface(),
+    receiver(0x0072, "Razer Mamba Wireless (Receiver)", TX_3F, 16_000),
+    wired(0x0073, "Razer Mamba Wireless (Wired)", TX_3F, 16_000).with_battery(),
+    receiver(0x0077, "Razer Pro Click (Receiver)", TX_1F, 16_000),
+    wired(0x007A, "Razer Viper Ultimate (Wired)", TX_3F, 20_000).with_battery(),
+    receiver(0x007B, "Razer Viper Ultimate (Receiver)", TX_3F, 20_000).with_extended_polling(1000),
+    wired(0x007C, "Razer DeathAdder V2 Pro (Wired)", TX_3F, 20_000).with_battery(),
+    receiver(0x007D, "Razer DeathAdder V2 Pro (Receiver)", TX_3F, 20_000),
+    wired(0x0080, "Razer Pro Click (Wired)", TX_1F, 16_000).with_battery(),
+    receiver(
+        0x0083,
+        "Razer Basilisk X HyperSpeed (Receiver)",
+        TX_FF,
+        16_000,
+    ),
+    wired(0x0085, "Razer Basilisk V2", TX_1F, 20_000).with_vendor_interface(),
+    wired(0x0086, "Razer Basilisk Ultimate (Wired)", TX_1F, 20_000).with_battery(),
+    receiver(0x0088, "Razer Basilisk Ultimate (Receiver)", TX_1F, 20_000),
+    wired(0x008C, "Razer DeathAdder V2 Mini", TX_3F, 8_500).with_vendor_interface(),
+    wired(0x008D, "Razer Naga Left-Handed Edition 2020", TX_1F, 20_000).with_vendor_interface(),
+    wired(0x008F, "Razer Naga Pro (Wired)", TX_1F, 20_000).with_battery(),
+    receiver(0x0090, "Razer Naga Pro (Receiver)", TX_1F, 20_000),
+    wired(0x0096, "Razer Naga X", TX_1F, 18_000).with_vendor_interface(),
+    receiver(0x009A, "Razer Pro Click Mini (Receiver)", TX_1F, 12_000),
+    receiver(
+        0x009C,
+        "Razer DeathAdder V2 X HyperSpeed (Receiver)",
+        TX_1F,
+        14_000,
+    ),
+    wired(
+        0x009E,
+        "Razer Viper Mini Signature Edition (Wired)",
+        TX_1F,
+        30_000,
+    )
+    .with_battery(),
+    receiver(
+        0x009F,
+        "Razer Viper Mini Signature Edition (Receiver)",
+        TX_1F,
+        30_000,
+    )
+    .with_extended_polling(8000),
+    wired(0x00A1, "Razer DeathAdder V2 Lite", TX_1F, 8_500).with_vendor_interface(),
+    wired(0x00AF, "Razer Cobra Pro (Wired)", TX_1F, 30_000).with_battery(),
+    receiver(0x00B0, "Razer Cobra Pro (Receiver)", TX_1F, 30_000).with_extended_polling(1000),
+    receiver(0x00B4, "Razer Naga V2 HyperSpeed (Receiver)", TX_1F, 30_000),
+    receiver(
+        0x00B9,
+        "Razer Basilisk V3 X HyperSpeed (Receiver)",
+        TX_1F,
+        18_000,
+    ),
+    wired(
+        0x00C4,
+        "Razer DeathAdder V3 HyperSpeed (Wired)",
+        TX_1F,
+        30_000,
+    )
+    .with_battery(),
+    receiver(
+        0x00C5,
+        "Razer DeathAdder V3 HyperSpeed (Receiver)",
+        TX_1F,
+        30_000,
+    ),
+    wired(
+        0x00C7,
+        "Razer Pro Click V2 Vertical Edition (Wired)",
+        TX_1F,
+        20_000,
+    )
+    .with_battery(),
+    receiver(
+        0x00C8,
+        "Razer Pro Click V2 Vertical Edition (Receiver)",
+        TX_1F,
+        20_000,
+    ),
+    wired(0x00CC, "Razer Basilisk V3 Pro 35K (Wired)", TX_1F, 35_000).with_battery(),
+    receiver(
+        0x00CD,
+        "Razer Basilisk V3 Pro 35K (Receiver)",
+        TX_1F,
+        35_000,
+    ),
+    wired(0x00D0, "Razer Pro Click V2 (Wired)", TX_1F, 20_000).with_battery(),
+    receiver(0x00D1, "Razer Pro Click V2 (Receiver)", TX_1F, 20_000),
+    wired(0x00D3, "Razer Basilisk Mobile (Wired)", TX_1F, 18_000).with_battery(),
+    receiver(0x00D4, "Razer Basilisk Mobile (Receiver)", TX_1F, 18_000),
+    wired(
+        0x00D6,
+        "Razer Basilisk V3 Pro 35K Phantom Green (Wired)",
+        TX_1F,
+        35_000,
+    )
+    .with_battery(),
+    receiver(
+        0x00D7,
+        "Razer Basilisk V3 Pro 35K Phantom Green (Receiver)",
+        TX_1F,
+        35_000,
+    ),
+    wired(0x00DA, "Razer Cobra HyperSpeed (Wired)", TX_1F, 26_000).with_battery(),
+    receiver(0x00DB, "Razer Cobra HyperSpeed (Receiver)", TX_1F, 26_000)
+        .with_extended_polling(1000),
+    wired(0x00DE, "Razer Viper V3 Pro SE (Wired)", TX_1F, 35_000)
+        .with_battery()
+        .with_vendor_interface(),
+    receiver(0x00DF, "Razer Viper V3 Pro SE (Receiver)", TX_1F, 35_000).with_vendor_interface(),
+    receiver(0x00E0, "Razer Orochi V2 (2026) (Receiver)", TX_1F, 18_000).with_vendor_interface(),
+    wired(0x00E5, "Razer Viper V4 Pro (Wired)", TX_1F, 50_000)
+        .with_battery()
+        .with_extended_polling(8000),
+    receiver(0x00E6, "Razer Viper V4 Pro (Receiver)", TX_1F, 50_000).with_extended_polling(8000),
+    wired(0x00E7, "Razer Naga V3 Pro (Wired)", TX_1F, 50_000).with_battery(),
+    receiver(0x00E8, "Razer Naga V3 Pro (Receiver)", TX_1F, 50_000).with_extended_polling(1000),
+    wired(
+        0x00EF,
+        "Razer DeathAdder V4 Pro Carbon Fiber Edition (Wired)",
+        TX_1F,
+        45_000,
+    )
+    .with_battery()
+    .with_extended_polling(8000),
+    receiver(
+        0x00F0,
+        "Razer DeathAdder V4 Pro Carbon Fiber Edition (Receiver)",
+        TX_1F,
+        45_000,
+    )
+    .with_extended_polling(8000),
 ];
 
 /// Looks up a Razer product profile by USB PID.
@@ -619,6 +860,23 @@ pub fn cmd_read_dpi_stages(storage: u8) -> RazerCommand {
     RazerCommand::new(0x04, 0x86, 0x26, vec![storage])
 }
 
+/// Viper V4 Pro form of [`cmd_read_dpi_stages`]: the reply may use the whole argument area.
+pub fn cmd_read_dpi_stages_v4() -> RazerCommand {
+    RazerCommand::new(0x04, 0x86, 0x50, Vec::new())
+}
+
+/// Viper V4 Pro form of [`cmd_set_dpi_stages`]: the size byte covers only the stages in use.
+pub fn cmd_set_dpi_stages_v4(
+    stages: &[DpiStage],
+    active_zero_based: u8,
+) -> CoreResult<RazerCommand> {
+    let mut command = cmd_set_dpi_stages(stages, active_zero_based, RAZER_STORAGE_VARSTORE)?;
+    let used = STAGE_OFFSET + stages.len() * STAGE_LENGTH;
+    command.args.truncate(used);
+    command.data_size = u8::try_from(used).unwrap_or(0x26);
+    Ok(command)
+}
+
 pub fn cmd_set_dpi_stages(
     stages: &[DpiStage],
     active_zero_based: u8,
@@ -674,8 +932,8 @@ pub fn cmd_set_polling_legacy(rate: PollingRateHz) -> CoreResult<RazerCommand> {
     Ok(RazerCommand::new(0x00, 0x05, 0x01, vec![divisor]))
 }
 
-pub fn cmd_read_polling_extended() -> RazerCommand {
-    RazerCommand::new(0x00, 0xC0, 0x02, vec![0x00])
+pub fn cmd_read_polling_extended(selector: u8) -> RazerCommand {
+    RazerCommand::new(0x00, 0xC0, 0x02, vec![selector])
 }
 
 pub fn cmd_set_polling_extended(rate: PollingRateHz, selector: u8) -> CoreResult<RazerCommand> {

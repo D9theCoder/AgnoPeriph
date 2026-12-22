@@ -1,0 +1,16 @@
+[package]
+name = "agnoperiph-driver-compx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+agnoperiph-core = { workspace = true }
+agnoperiph-transport = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+
+[lints]
+workspace = true

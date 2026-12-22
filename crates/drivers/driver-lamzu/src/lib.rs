@@ -1,9 +1,8 @@
-//! Lamzu peripheral driver (Atlantis CompX Report-8 + extensible Aurora codec seam).
+//! Lamzu peripheral driver (Atlantis CompX Report-8). `driver-xvi` serves the Aurora mice.
 
 #![forbid(unsafe_code)]
 
 pub mod atlantis;
-pub mod aurora;
 pub mod crystall;
 
 use std::fmt;
@@ -1175,26 +1174,5 @@ mod tests {
         let addresses: Vec<_> = writes.iter().map(|w| (w.address, w.len)).collect();
         assert_eq!(addresses, vec![(799, 10), (809, 2), (768, 6), (96, 4)]);
         assert_eq!(&writes[3].payload[..3], &[0x06, 0x00, 0x03]);
-    }
-
-    #[test]
-    fn aurora_codec_encodes_and_decodes_cleanly() {
-        let req = aurora::encode_page_request(0x01, 0x04, 0x02, 0x08, &[0xAA, 0xBB]);
-        assert_eq!(req.len(), 64);
-        assert_eq!(&req[..8], &[0x00, 0x00, 0x01, 0x04, 0x02, 0x08, 0xAA, 0xBB]);
-
-        let dpi_payload = [0x00, 0x02, 0x03, 0x20, 0x03, 0x20, 0x06, 0x40, 0x06, 0x40];
-        let stages = aurora::decode_dpi_stages(&dpi_payload).unwrap();
-        assert_eq!(stages.len(), 2);
-        assert_eq!(stages[0].x.value(), 800);
-        assert_eq!(stages[1].x.value(), 1600);
-        assert_eq!(
-            aurora::decode_lift_off(0x87),
-            Some(LiftOffDistance::TenthsMm(7))
-        );
-        assert_eq!(
-            aurora::decode_firmware(&[0, 0, 2, 14]).as_deref(),
-            Some("v2.14")
-        );
     }
 }

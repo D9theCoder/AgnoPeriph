@@ -88,6 +88,11 @@ crc = packet[2] ^ packet[3] ^ ... ^ packet[87]
 | `0x0F` | `0x02` | `6..=12` | `[0x01, led, effect, ...]` | Sets Extended Matrix lighting (`led`: `0x00`=All, `0x01`=Scroll, `0x04`=Logo) |
 | `0x0F` | `0x04` | `0x03` | `[0x01, led, val]` | Sets Extended Matrix LED brightness (`0..=255`) |
 
+### Viper V4 Pro (`0x00E5`, `0x00E6`)
+
+Same 90-byte frame and transaction ID `0x1F`. The DPI stage read declares 80 argument bytes, the stage write starts with `[01, active, count]` and seven bytes per stage, and the extended polling command uses selector `01`. All products are in `crates/drivers/driver-razer/src/protocol.rs`. The new products have no lighting or lift-off support, and AgnoPeriph has not tested them on real mice. The Basilisk V4 Pro is left out because its DPI storage follows the active profile.
+
 ## 5. Evidence Sources
+- `OpenMouse-Project/mouse-protocol` (`src/razer/v4.ts`): Viper V4 Pro frames.
 - `OpenMouse-Project/mouse-protocol`: `src/razer/codec.ts`, `src/razer/devices.ts`, `src/drivers/razer/hid.ts` (hardware-verified on Viper V3 Pro `0x00C0`/`0x00C1`, Viper V2 Pro `0x00A5`/`0x00A6`, DeathAdder V3 Pro `0x00B6`/`0x00B7`, Viper V3 HyperSpeed `0x00B8`, Naga V2 Pro `0x00A7`/`0x00A8`, Diamondback Chroma `0x004C`).
 - `openrazer/openrazer`: `driver/razercommon.h`, `driver/razermouse_driver.c`.

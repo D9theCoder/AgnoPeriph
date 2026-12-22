@@ -114,17 +114,22 @@ name = "agnoperiph"
 version = "0.1.0"
 dependencies = [
  "agnoperiph-core",
+ "agnoperiph-driver-asus",
  "agnoperiph-driver-atk",
+ "agnoperiph-driver-compx",
  "agnoperiph-driver-endgame-gear",
  "agnoperiph-driver-finalmouse",
+ "agnoperiph-driver-hyperx",
  "agnoperiph-driver-lamzu",
  "agnoperiph-driver-logitech",
  "agnoperiph-driver-mchose",
  "agnoperiph-driver-pulsar",
  "agnoperiph-driver-razer",
+ "agnoperiph-driver-vaxee",
  "agnoperiph-driver-via",
  "agnoperiph-driver-wlmouse",
  "agnoperiph-driver-wooting",
+ "agnoperiph-driver-xvi",
  "agnoperiph-transport",
  "agnoperiph-winsys",
  "anyhow",
@@ -146,17 +151,22 @@ name = "agnoperiph-cli"
 version = "0.1.0"
 dependencies = [
  "agnoperiph-core",
+ "agnoperiph-driver-asus",
  "agnoperiph-driver-atk",
+ "agnoperiph-driver-compx",
  "agnoperiph-driver-endgame-gear",
  "agnoperiph-driver-finalmouse",
+ "agnoperiph-driver-hyperx",
  "agnoperiph-driver-lamzu",
  "agnoperiph-driver-logitech",
  "agnoperiph-driver-mchose",
  "agnoperiph-driver-pulsar",
  "agnoperiph-driver-razer",
+ "agnoperiph-driver-vaxee",
  "agnoperiph-driver-via",
  "agnoperiph-driver-wlmouse",
  "agnoperiph-driver-wooting",
+ "agnoperiph-driver-xvi",
  "agnoperiph-transport",
  "anyhow",
  "clap",
@@ -176,14 +186,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "agnoperiph-driver-asus"
+version = "0.1.0"
+dependencies = [
+ "agnoperiph-core",
+ "agnoperiph-transport",
+]
+
+[[package]]
 name = "agnoperiph-driver-atk"
+version = "0.1.0"
+dependencies = [
+ "agnoperiph-core",
+ "agnoperiph-driver-compx",
+ "agnoperiph-transport",
+ "hex",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "agnoperiph-driver-compx"
 version = "0.1.0"
 dependencies = [
  "agnoperiph-core",
  "agnoperiph-transport",
  "hex",
- "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -209,10 +237,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agnoperiph-driver-hyperx"
+version = "0.1.0"
+dependencies = [
+ "agnoperiph-core",
+ "agnoperiph-transport",
+]
+
+[[package]]
 name = "agnoperiph-driver-lamzu"
 version = "0.1.0"
 dependencies = [
  "agnoperiph-core",
+ "agnoperiph-driver-compx",
  "agnoperiph-transport",
  "hex",
  "thiserror 2.0.21",
@@ -246,6 +283,7 @@ name = "agnoperiph-driver-pulsar"
 version = "0.1.0"
 dependencies = [
  "agnoperiph-core",
+ "agnoperiph-driver-compx",
  "agnoperiph-transport",
  "hex",
  "thiserror 2.0.21",
@@ -264,6 +302,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agnoperiph-driver-vaxee"
+version = "0.1.0"
+dependencies = [
+ "agnoperiph-core",
+ "agnoperiph-transport",
+]
+
+[[package]]
 name = "agnoperiph-driver-via"
 version = "0.1.0"
 dependencies = [
@@ -279,6 +325,7 @@ name = "agnoperiph-driver-wlmouse"
 version = "0.1.0"
 dependencies = [
  "agnoperiph-core",
+ "agnoperiph-driver-xvi",
  "agnoperiph-transport",
  "hex",
  "thiserror 2.0.21",
@@ -294,6 +341,14 @@ dependencies = [
  "hex",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "agnoperiph-driver-xvi"
+version = "0.1.0"
+dependencies = [
+ "agnoperiph-core",
+ "agnoperiph-transport",
 ]
 
 [[package]]

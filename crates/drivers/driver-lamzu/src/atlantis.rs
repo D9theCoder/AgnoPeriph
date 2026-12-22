@@ -121,27 +121,7 @@ pub mod flash {
     pub const PROFILE_COUNT: u8 = 4;
 }
 
-/// Computes the trailing CompX `0x55`-sum checksum byte: `(0x55 - sum(data)) & 0xFF`.
-pub fn compute_checksum(data: &[u8]) -> u8 {
-    let sum = data.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-    CHECKSUM_TARGET.wrapping_sub(sum)
-}
-
-/// Verifies that a byte slice including its trailing checksum sums to `0x55 (mod 256)`.
-pub fn is_checksum_valid(bytes_with_checksum: &[u8]) -> bool {
-    let sum = bytes_with_checksum
-        .iter()
-        .fold(0u8, |acc, &b| acc.wrapping_add(b));
-    sum == CHECKSUM_TARGET
-}
-
-/// Seals a flash field value slice by appending its trailing `0x55`-sum checksum byte.
-pub fn seal_field(values: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() + 1);
-    out.extend_from_slice(values);
-    out.push(compute_checksum(values));
-    out
-}
+pub use agnoperiph_driver_compx::protocol::{compute_checksum, is_checksum_valid, seal_field};
 
 /// Packet validator callback enforcing the 17-byte Report-8 checksum invariant before transmission.
 pub fn verify_packet_checksum(_kind: ReportKind, report: &[u8]) -> Result<(), String> {
@@ -173,23 +153,8 @@ pub fn encode_request(
     address: u16,
     payload: &[u8],
 ) -> CoreResult<[u8; ATLANTIS_PACKET_LEN]> {
-    if payload.len() > ATLANTIS_MAX_PAYLOAD {
-        return Err(CoreError::Validation(format!(
-            "Atlantis payload length {} exceeds max {ATLANTIS_MAX_PAYLOAD}",
-            payload.len()
-        )));
-    }
-    let mut frame = [0u8; ATLANTIS_PACKET_LEN];
-    frame[0] = ATLANTIS_REPORT_ID;
-    frame[1] = cmd as u8;
-    frame[2] = 0x00;
-    let [addr_hi, addr_lo] = address.to_be_bytes();
-    frame[3] = addr_hi;
-    frame[4] = addr_lo;
-    frame[5] = u8::try_from(payload.len()).unwrap_or(0);
-    frame[6..6 + payload.len()].copy_from_slice(payload);
-    frame[16] = compute_checksum(&frame[..16]);
-    Ok(frame)
+    let len = u8::try_from(payload.len()).unwrap_or(u8::MAX);
+    agnoperiph_driver_compx::protocol::encode_frame(cmd as u8, address, len, payload)
 }
 
 /// Decoded 17-byte CompX Report-8 reply frame.

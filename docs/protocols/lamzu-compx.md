@@ -18,7 +18,7 @@
 - **Fixed Packet Size (including Report ID):** **17 bytes** (`[0x08, cmd, error, addr_hi, addr_lo, payload_len, payload[0..10], checksum]`)
 
 ### Lamzu Aurora / Newer CompX Generation (Extensible Seam)
-- Newer models (`0x373E`, `0x37B0`) use a 64-byte feature-report page/command protocol (`Report ID 0x00`, 6-byte header `[status, 0x00, target, length, page, command]`, status codes `0x00` request, `0xA0` pending, `0xA1` ok, `0xA2` unsupported, `0xA3` busy). Supported as a dedicated codec module in `driver-lamzu` for future Aurora models.
+- Newer models (`0x373E`, `0x37B0`) use a 64-byte feature-report page/command protocol (`Report ID 0x00`, 6-byte header `[status, 0x00, target, length, page, command]`, status codes `0x00` request, `0xA0` pending, `0xA1` ok, `0xA2` unsupported, `0xA3` busy). `driver-xvi` supports them; see `xvi-page-command.md`.
 
 ## 2. Atlantis Framing & Checksum Algorithm
 

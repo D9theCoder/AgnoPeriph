@@ -14,6 +14,11 @@ members = [
     "crates/drivers/driver-endgame-gear",
     "crates/drivers/driver-wooting",
     "crates/drivers/driver-via",
+    "crates/drivers/driver-compx",
+    "crates/drivers/driver-xvi",
+    "crates/drivers/driver-asus",
+    "crates/drivers/driver-hyperx",
+    "crates/drivers/driver-vaxee",
     "crates/winsys",
     "crates/cli",
     "crates/ui",
@@ -27,17 +32,22 @@ authors = ["AgnoPeriph Contributors"]
 
 [workspace.dependencies]
 agnoperiph-core = { path = "crates/core" }
+agnoperiph-driver-asus = { path = "crates/drivers/driver-asus" }
 agnoperiph-driver-atk = { path = "crates/drivers/driver-atk" }
+agnoperiph-driver-compx = { path = "crates/drivers/driver-compx" }
 agnoperiph-driver-endgame-gear = { path = "crates/drivers/driver-endgame-gear" }
 agnoperiph-driver-finalmouse = { path = "crates/drivers/driver-finalmouse" }
+agnoperiph-driver-hyperx = { path = "crates/drivers/driver-hyperx" }
 agnoperiph-driver-lamzu = { path = "crates/drivers/driver-lamzu" }
 agnoperiph-driver-logitech = { path = "crates/drivers/driver-logitech" }
 agnoperiph-driver-mchose = { path = "crates/drivers/driver-mchose" }
 agnoperiph-driver-pulsar = { path = "crates/drivers/driver-pulsar" }
 agnoperiph-driver-razer = { path = "crates/drivers/driver-razer" }
+agnoperiph-driver-vaxee = { path = "crates/drivers/driver-vaxee" }
 agnoperiph-driver-via = { path = "crates/drivers/driver-via" }
 agnoperiph-driver-wlmouse = { path = "crates/drivers/driver-wlmouse" }
 agnoperiph-driver-wooting = { path = "crates/drivers/driver-wooting" }
+agnoperiph-driver-xvi = { path = "crates/drivers/driver-xvi" }
 agnoperiph-transport = { path = "crates/transport" }
 agnoperiph-winsys = { path = "crates/winsys" }
 

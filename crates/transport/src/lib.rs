@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod conformance;
 pub mod descriptor;
 pub mod error;
 pub mod guard;
@@ -10,6 +11,7 @@ pub mod hidapi_backend;
 pub mod mock;
 pub mod packet;
 pub mod traits;
+pub mod virtual_device;
 
 pub use descriptor::{HidBusType, HidDeviceDescriptor};
 pub use error::{TransportError, TransportResult};
@@ -23,6 +25,7 @@ pub use packet::{
 pub use traits::{
     HidEnumerator, HidTransport, MemoryPacketSink, NoOpPacketSink, PacketSink, TracingPacketSink,
 };
+pub use virtual_device::{VirtualFirmware, VirtualHidDevice, VirtualReply};
 
 #[cfg(test)]
 mod tests {
