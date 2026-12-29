@@ -8,12 +8,17 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use agnoperiph_core::{
-    Brightness, DebounceMs, DpiStage, KeyIndex, KeyboardConfigSnapshot, LiftOffDistance,
-    PollingRateHz, RapidTriggerConfig, RgbEffect, RgbZoneId, TravelHundredthsMm,
+    Brightness, ButtonAction, ButtonId, ButtonSnapshot, DebounceMs, DpiStage, KeyCode, KeyIndex,
+    KeyboardConfigSnapshot, LiftOffDistance, MacroSlot, PointerSnapshot, PollingRateHz,
+    RapidTriggerConfig, RgbEffect, RgbZoneId, TravelHundredthsMm,
 };
 
 use crate::app::mm;
-use crate::backend::{ActuationTarget, DeviceSnapshot, PointerChange, SettingChange};
+use crate::backend::{
+    ActuationTarget, DeviceSnapshot, PointerChange, PointerState, SettingChange,
+    apply_change_to_snapshot, is_key_function_code,
+};
+use crate::key_functions::KeyFunctions;
 
 /// Staged pointer edits; `None` keeps the device value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +30,53 @@ pub(crate) struct PointerDraft {
     pub(crate) motion_sync: Option<bool>,
     pub(crate) angle_snapping: Option<bool>,
     pub(crate) ripple_control: Option<bool>,
+    pub(crate) sleep_timeout_s: Option<u16>,
+    pub(crate) angle_tuning_deg: Option<i8>,
+}
+
+impl PointerDraft {
+    /// Stages every value of `target` that the mouse can hold. Its own stage colours stay.
+    pub(crate) fn stage(&mut self, target: &PointerSnapshot, state: &PointerState) {
+        let caps = &state.capabilities;
+        let target = target.clone().limited_to(caps);
+        let mut stages = target.dpi_stages;
+        for stage in &mut stages {
+            stage.indicator_color = state
+                .snapshot
+                .dpi_stages
+                .iter()
+                .find(|own| own.index == stage.index)
+                .and_then(|own| own.indicator_color);
+        }
+        self.dpi_stages = Some(stages);
+        self.polling_rate =
+            Some(target.polling_rate).filter(|r| caps.supported_polling_rates.contains(r));
+        self.lod = target.lod;
+        self.debounce = target.debounce_ms;
+        self.motion_sync = target.motion_sync;
+        self.angle_snapping = target.angle_snapping;
+        self.ripple_control = target.ripple_control;
+        self.sleep_timeout_s = target.sleep_timeout_s;
+        self.angle_tuning_deg = target.angle_tuning_deg;
+    }
+}
+
+/// `90` seconds as `90 s`, `300` as `5 min`.
+pub(crate) fn sleep_label(seconds: u16) -> String {
+    match seconds {
+        0 => "Never".to_owned(),
+        _ if seconds.is_multiple_of(60) => format!("{} min", seconds / 60),
+        _ => format!("{seconds} s"),
+    }
+}
+
+/// `3` degrees as `+3°`.
+pub(crate) fn angle_label(degrees: i8) -> String {
+    if degrees == 0 {
+        "0°".to_owned()
+    } else {
+        format!("{degrees:+}°")
+    }
 }
 
 /// One staged lighting zone: effect and brightness are written together.
@@ -39,11 +91,17 @@ pub(crate) struct ZoneDraft {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DeviceDraft {
     pub(crate) pointer: PointerDraft,
+    pub(crate) buttons: BTreeMap<ButtonId, ButtonAction>,
     pub(crate) actuation: BTreeMap<KeyIndex, TravelHundredthsMm>,
     pub(crate) rapid_trigger: BTreeMap<KeyIndex, RapidTriggerConfig>,
     pub(crate) deadzones: Option<(TravelHundredthsMm, TravelHundredthsMm)>,
     pub(crate) rgb: BTreeMap<u8, ZoneDraft>,
     pub(crate) keyboard_config: Option<KeyboardConfigSnapshot>,
+    /// The complete set of paired and advanced keys, staged by an import.
+    pub(crate) key_functions: Option<KeyFunctions>,
+    /// Key bindings by layer and key, staged by an import.
+    pub(crate) keymap: BTreeMap<(u8, KeyIndex), KeyCode>,
+    pub(crate) macros: Option<Vec<MacroSlot>>,
 }
 
 /// One row of the pending-changes list, and the unit a per-item revert removes.
@@ -56,11 +114,17 @@ pub enum ChangeId {
     MotionSync,
     AngleSnapping,
     RippleControl,
+    SleepTimeout,
+    AngleTuning,
+    Button(ButtonId),
     Actuation,
     RapidTrigger,
     Deadzones,
     Lighting(u8),
     KeyboardConfig,
+    KeyFunctions,
+    Keymap,
+    Macros,
 }
 
 impl ChangeId {
@@ -74,11 +138,17 @@ impl ChangeId {
             Self::MotionSync => "motion-sync".into(),
             Self::AngleSnapping => "angle-snapping".into(),
             Self::RippleControl => "ripple-control".into(),
+            Self::SleepTimeout => "sleep-timeout".into(),
+            Self::AngleTuning => "angle-tuning".into(),
+            Self::Button(button) => format!("button-{}", button.slug()),
             Self::Actuation => "actuation".into(),
             Self::RapidTrigger => "rapid-trigger".into(),
             Self::Deadzones => "deadzones".into(),
             Self::Lighting(zone) => format!("lighting-{zone}"),
             Self::KeyboardConfig => "keyboard-config".into(),
+            Self::KeyFunctions => "paired-keys".into(),
+            Self::Keymap => "keymap".into(),
+            Self::Macros => "macros".into(),
         }
     }
 }
@@ -163,8 +233,25 @@ impl DeviceDraft {
                 if p.ripple_control.is_some() && p.ripple_control == snap.ripple_control {
                     p.ripple_control = None;
                 }
+                if p.sleep_timeout_s.is_some() && p.sleep_timeout_s == snap.sleep_timeout_s {
+                    p.sleep_timeout_s = None;
+                }
+                if p.angle_tuning_deg.is_some() && p.angle_tuning_deg == snap.angle_tuning_deg {
+                    p.angle_tuning_deg = None;
+                }
             }
             None => self.pointer = PointerDraft::default(),
+        }
+        self.buttons.retain(|button, action| {
+            device
+                .buttons
+                .as_ref()
+                .and_then(|state| state.snapshot.action(*button))
+                .is_some_and(|held| held != *action)
+        });
+        // Taking back one half of a left and right swap must not leave no left click.
+        if !self.buttons.is_empty() && self.button_changes(device).is_empty() {
+            self.buttons.clear();
         }
         if let Some(he) = device.hall_effect.as_ref() {
             {
@@ -211,6 +298,24 @@ impl DeviceDraft {
         }) {
             self.keyboard_config = None;
         }
+        if self
+            .key_functions
+            .as_ref()
+            .is_some_and(|functions| device.hall_effect.is_none() || functions.is_held_by(device))
+        {
+            self.key_functions = None;
+        }
+        self.keymap.retain(|(layer, key), code| {
+            bound_code(device, *layer, *key).is_some_and(|held| held != *code)
+        });
+        if self.macros.as_ref().is_some_and(|slots| {
+            device
+                .macros
+                .as_ref()
+                .is_none_or(|macros| macros.slots == *slots)
+        }) {
+            self.macros = None;
+        }
     }
 
     /// Returns `device` with every staged edit applied, for rendering the editors.
@@ -240,6 +345,17 @@ impl DeviceDraft {
             if p.ripple_control.is_some() {
                 snap.ripple_control = p.ripple_control;
             }
+            if p.sleep_timeout_s.is_some() {
+                snap.sleep_timeout_s = p.sleep_timeout_s;
+            }
+            if p.angle_tuning_deg.is_some() {
+                snap.angle_tuning_deg = p.angle_tuning_deg;
+            }
+        }
+        if let Some(buttons) = out.buttons.as_mut() {
+            for (button, action) in &self.buttons {
+                buttons.snapshot.set(*button, *action);
+            }
         }
         if let Some(he) = out.hall_effect.as_mut() {
             for key in &mut he.snapshot.keys {
@@ -266,11 +382,14 @@ impl DeviceDraft {
         if let (Some(cfg), Some(kc)) = (self.keyboard_config, out.keyboard_config.as_mut()) {
             kc.snapshot = cfg;
         }
+        for (_, change) in self.key_function_changes(device).iter().flatten() {
+            apply_change_to_snapshot(&mut out, change);
+        }
         out
     }
 
     /// Removes one pending change.
-    pub(crate) fn revert(&mut self, id: ChangeId) {
+    pub(crate) fn revert(&mut self, id: ChangeId, device: &DeviceSnapshot) {
         let p = &mut self.pointer;
         match id {
             ChangeId::DpiStages => p.dpi_stages = None,
@@ -280,6 +399,11 @@ impl DeviceDraft {
             ChangeId::MotionSync => p.motion_sync = None,
             ChangeId::AngleSnapping => p.angle_snapping = None,
             ChangeId::RippleControl => p.ripple_control = None,
+            ChangeId::SleepTimeout => p.sleep_timeout_s = None,
+            ChangeId::AngleTuning => p.angle_tuning_deg = None,
+            ChangeId::Button(button) => {
+                self.buttons.remove(&button);
+            }
             ChangeId::Actuation => self.actuation.clear(),
             ChangeId::RapidTrigger => self.rapid_trigger.clear(),
             ChangeId::Deadzones => self.deadzones = None,
@@ -287,6 +411,17 @@ impl DeviceDraft {
                 self.rgb.remove(&zone);
             }
             ChangeId::KeyboardConfig => self.keyboard_config = None,
+            // A binding that starts or ends a key function only makes sense with that function.
+            ChangeId::KeyFunctions => {
+                self.key_functions = None;
+                self.keymap
+                    .retain(|at, code| !is_function_binding(device, *at, *code));
+            }
+            ChangeId::Keymap if self.key_functions.is_some() => self
+                .keymap
+                .retain(|at, code| is_function_binding(device, *at, *code)),
+            ChangeId::Keymap => self.keymap.clear(),
+            ChangeId::Macros => self.macros = None,
         }
     }
 
@@ -375,6 +510,42 @@ impl DeviceDraft {
                         on_off(value),
                     );
                 }
+            }
+        }
+        if let Some(pointer) = device.pointer.as_ref() {
+            let snap = &pointer.snapshot;
+            if let Some(seconds) = self.pointer.sleep_timeout_s {
+                push(
+                    ChangeId::SleepTimeout,
+                    "Sleep timer",
+                    None,
+                    snap.sleep_timeout_s.map_or_else(|| "–".into(), sleep_label),
+                    sleep_label(seconds),
+                );
+            }
+            if let Some(degrees) = self.pointer.angle_tuning_deg {
+                push(
+                    ChangeId::AngleTuning,
+                    "Angle tuning",
+                    None,
+                    snap.angle_tuning_deg
+                        .map_or_else(|| "–".into(), angle_label),
+                    angle_label(degrees),
+                );
+            }
+        }
+        if let Some(buttons) = device.buttons.as_ref() {
+            for (button, action) in &self.buttons {
+                push(
+                    ChangeId::Button(*button),
+                    button.label(),
+                    None,
+                    buttons
+                        .snapshot
+                        .action(*button)
+                        .map_or_else(|| "–".into(), |held| held.to_string()),
+                    action.to_string(),
+                );
             }
         }
         if let Some(he) = device.hall_effect.as_ref() {
@@ -474,6 +645,48 @@ impl DeviceDraft {
                     .join(", "),
             );
         }
+        if let Some(functions) = &self.key_functions {
+            push(
+                ChangeId::KeyFunctions,
+                "Paired keys",
+                None,
+                KeyFunctions::of(device).summary(),
+                functions.summary(),
+            );
+        }
+        let rebound: Vec<KeyIndex> = self
+            .keymap
+            .iter()
+            .filter(|(at, code)| {
+                self.key_functions.is_none() || !is_function_binding(device, **at, **code)
+            })
+            .map(|((_, key), _)| *key)
+            .collect();
+        if !rebound.is_empty() {
+            push(
+                ChangeId::Keymap,
+                "Key bindings",
+                Some(key_scope(rebound.iter(), usize::MAX, key_label)),
+                "current".to_owned(),
+                "imported".to_owned(),
+            );
+        }
+        if let (Some(slots), Some(macros)) = (&self.macros, device.macros.as_ref()) {
+            let used = |slots: &[MacroSlot]| {
+                let count = slots
+                    .iter()
+                    .filter(|s| s.is_readonly || !s.steps.is_empty())
+                    .count();
+                format!("{count} in use")
+            };
+            push(
+                ChangeId::Macros,
+                "Macros",
+                None,
+                used(&macros.slots),
+                used(slots),
+            );
+        }
         out
     }
 
@@ -493,14 +706,11 @@ impl DeviceDraft {
                     ChangeId::DpiStages,
                     SettingChange::Pointer(PointerChange::DpiStages {
                         stages: stages.clone(),
-                        active: pointer.snapshot.active_dpi_stage,
+                        active: pointer
+                            .snapshot
+                            .active_dpi_stage
+                            .min(u8::try_from(stages.len().saturating_sub(1)).unwrap_or(u8::MAX)),
                     }),
-                ));
-            }
-            if let Some(rate) = p.polling_rate {
-                out.push((
-                    ChangeId::PollingRate,
-                    SettingChange::Pointer(PointerChange::PollingRate(rate)),
                 ));
             }
             if let Some(lod) = p.lod {
@@ -533,7 +743,29 @@ impl DeviceDraft {
                     SettingChange::Pointer(PointerChange::RippleControl(on)),
                 ));
             }
+            if let Some(seconds) = p.sleep_timeout_s {
+                out.push((
+                    ChangeId::SleepTimeout,
+                    SettingChange::Pointer(PointerChange::SleepTimeout(seconds)),
+                ));
+            }
+            if let Some(degrees) = p.angle_tuning_deg {
+                out.push((
+                    ChangeId::AngleTuning,
+                    SettingChange::Pointer(PointerChange::AngleTuning(degrees)),
+                ));
+            }
         }
+        out.extend(self.button_changes(device));
+        // A new rate can restart the USB connection, so it comes after the other settings.
+        if let Some(rate) = p.polling_rate.filter(|_| device.pointer.is_some()) {
+            out.push((
+                ChangeId::PollingRate,
+                SettingChange::Pointer(PointerChange::PollingRate(rate)),
+            ));
+        }
+        let [cleared, written] = self.key_function_changes(device);
+        out.extend(cleared);
         if let Some(he) = device.hall_effect.as_ref() {
             let total = he.snapshot.keys.len();
             if let Some((top, bottom)) = self.deadzones {
@@ -577,6 +809,7 @@ impl DeviceDraft {
                 out.push((ChangeId::RapidTrigger, change));
             }
         }
+        out.extend(written);
         for (zone, draft) in &self.rgb {
             out.push((
                 ChangeId::Lighting(*zone),
@@ -592,6 +825,95 @@ impl DeviceDraft {
         }
         out
     }
+
+    /// Button writes, with new left clicks first so that the mouse never lacks one.
+    fn button_changes(&self, device: &DeviceSnapshot) -> Vec<(ChangeId, SettingChange)> {
+        let Some(state) = device.buttons.as_ref() else {
+            return Vec::new();
+        };
+        let mut target = ButtonSnapshot::default();
+        for (button, action) in &self.buttons {
+            target
+                .bindings
+                .push(agnoperiph_core::ButtonBinding::new(*button, *action));
+        }
+        state
+            .capabilities
+            .changes_between(&state.snapshot, &target)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|binding| {
+                (
+                    ChangeId::Button(binding.button),
+                    SettingChange::Button(binding),
+                )
+            })
+            .collect()
+    }
+
+    /// Writes for paired keys, bindings and macros: first what must go before the travel
+    /// settings, then the rest.
+    fn key_function_changes(&self, device: &DeviceSnapshot) -> [Vec<(ChangeId, SettingChange)>; 2] {
+        let mut cleared = Vec::new();
+        let mut written = Vec::new();
+        if let Some(functions) = &self.key_functions {
+            let own_code = |key| {
+                self.keymap
+                    .get(&(0, key))
+                    .copied()
+                    .filter(|code| !is_key_function_code(*code))
+            };
+            let tag = |change| (ChangeId::KeyFunctions, change);
+            cleared.extend(
+                functions
+                    .clearing_changes(device, own_code)
+                    .into_iter()
+                    .map(tag),
+            );
+            written.extend(functions.writing_changes(device).into_iter().map(tag));
+        }
+        if !self.keymap.is_empty() {
+            // Function writes also bind their keys, which then need no write of their own.
+            let mut reached = device.clone();
+            for (_, change) in cleared.iter().chain(&written) {
+                apply_change_to_snapshot(&mut reached, change);
+            }
+            for (&(layer, key), &code) in &self.keymap {
+                if bound_code(&reached, layer, key) == Some(code) {
+                    continue;
+                }
+                let id = if self.key_functions.is_some()
+                    && is_function_binding(device, (layer, key), code)
+                {
+                    ChangeId::KeyFunctions
+                } else {
+                    ChangeId::Keymap
+                };
+                written.push((id, SettingChange::KeyBinding { layer, key, code }));
+            }
+        }
+        if let Some(slots) = &self.macros {
+            written.push((ChangeId::Macros, SettingChange::Macros(slots.clone())));
+        }
+        [cleared, written]
+    }
+}
+
+pub(crate) fn bound_code(device: &DeviceSnapshot, layer: u8, key: KeyIndex) -> Option<KeyCode> {
+    let layers = &device.keymap.as_ref()?.snapshot.layers;
+    let keys = layers.get(usize::from(layer))?;
+    keys.get(usize::from(key.value())).copied()
+}
+
+/// Whether binding `code` gives the key a DKS, Mod-tap or Toggle function or takes it away.
+fn is_function_binding(
+    device: &DeviceSnapshot,
+    (layer, key): (u8, KeyIndex),
+    code: KeyCode,
+) -> bool {
+    layer == 0
+        && (is_key_function_code(code)
+            || bound_code(device, layer, key).is_some_and(is_key_function_code))
 }
 
 /// `true` when the writes rewrite every key's actuation, which erases the onboard table.
@@ -761,7 +1083,7 @@ mod tests {
         assert_eq!(pending[0].to, "0.80 mm");
         assert_eq!(pending[1].id, ChangeId::Deadzones);
 
-        draft.revert(ChangeId::Actuation);
+        draft.revert(ChangeId::Actuation, &kb);
         assert!(draft.actuation.is_empty());
     }
 
@@ -852,6 +1174,36 @@ mod tests {
             draft.overlay(&mouse).pointer.unwrap().snapshot.polling_rate,
             rate
         );
+    }
+
+    #[test]
+    fn a_left_and_right_swap_writes_the_new_left_click_first() {
+        use agnoperiph_core::MouseButton;
+
+        let mouse = device(MOCK_MOUSE_ID);
+        let mut draft = DeviceDraft::default();
+        let (left, right) = (
+            ButtonAction::Mouse(MouseButton::Left),
+            ButtonAction::Mouse(MouseButton::Right),
+        );
+        draft.buttons.insert(ButtonId::Left, right);
+        draft.buttons.insert(ButtonId::Right, left);
+        let ids = |draft: &DeviceDraft| {
+            draft
+                .setting_changes(&mouse)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&draft),
+            [
+                ChangeId::Button(ButtonId::Right),
+                ChangeId::Button(ButtonId::Left)
+            ]
+        );
+        draft.revert(ChangeId::Button(ButtonId::Left), &mouse);
+        assert_eq!(ids(&draft), [ChangeId::Button(ButtonId::Right)]);
     }
 
     #[test]

@@ -9,9 +9,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use agnoperiph_core::{
-    DeviceId, DksBinding, KeyCode, KeyHallEffectConfig, KeyIndex, KeyboardConfigSnapshot,
-    ModTapBinding, ProfileSlot, RapidSwitchPair, RgbZoneState, SocdPair, ToggleKeyBinding,
-    TravelHundredthsMm,
+    ButtonSnapshot, DeviceId, DksBinding, KeyCode, KeyHallEffectConfig, KeyIndex,
+    KeyboardConfigSnapshot, ModTapBinding, PointerSnapshot, ProfileSlot, RapidSwitchPair,
+    RgbZoneState, SocdPair, ToggleKeyBinding, TravelHundredthsMm,
 };
 use agnoperiph_winsys::foreground::foreground_window;
 use agnoperiph_winsys::processes::ProcessNames;
@@ -19,6 +19,7 @@ use gpui_kit::component::ThemeMode;
 use serde::{Deserialize, Serialize};
 
 use crate::design::Accent;
+use crate::key_functions::KeyFunctions;
 
 /// Number of default software profile slots provisioned for devices without multi-slot hardware profiles.
 pub const DEFAULT_SOFTWARE_PROFILE_SLOTS: u8 = 4;
@@ -117,11 +118,11 @@ impl GameProfile {
 }
 
 /// Snapshot of device settings saved inside a host-managed software profile slot
-/// (used for devices like ATK RS7 whose firmware only has a single onboard slot).
+/// (used for devices without onboard profiles, like the ATK RS7 and many mice).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
-pub struct SavedKeyboardPreset {
+pub struct SavedPreset {
     /// `true` once Hall Effect state (per-key tuning & paired/advanced keys) has been saved here.
     pub has_hall_effect: bool,
     pub global_actuation: Option<TravelHundredthsMm>,
@@ -138,9 +139,12 @@ pub struct SavedKeyboardPreset {
     pub toggle_bindings: Vec<ToggleKeyBinding>,
     pub rgb_zones: Vec<RgbZoneState>,
     pub keyboard_config: Option<KeyboardConfigSnapshot>,
+    /// Sensor settings of a mouse, with its active DPI stage.
+    pub pointer: Option<PointerSnapshot>,
+    pub buttons: Option<ButtonSnapshot>,
 }
 
-impl SavedKeyboardPreset {
+impl SavedPreset {
     /// Returns `true` when nothing has been saved into this preset yet.
     pub fn is_empty(&self) -> bool {
         !self.has_hall_effect
@@ -155,6 +159,28 @@ impl SavedKeyboardPreset {
             && self.toggle_bindings.is_empty()
             && self.rgb_zones.is_empty()
             && self.keyboard_config.is_none()
+            && self.pointer.is_none()
+            && self.buttons.is_none()
+    }
+
+    pub(crate) fn key_functions(&self) -> KeyFunctions {
+        KeyFunctions {
+            socd_pairs: self.socd_pairs.clone(),
+            rapid_switch_pairs: self.rapid_switch_pairs.clone(),
+            dks_bindings: self.dks_bindings.clone(),
+            dks_keys: self.dks_keys.clone(),
+            mod_tap_bindings: self.mod_tap_bindings.clone(),
+            toggle_bindings: self.toggle_bindings.clone(),
+        }
+    }
+
+    pub(crate) fn set_key_functions(&mut self, functions: KeyFunctions) {
+        self.socd_pairs = functions.socd_pairs;
+        self.rapid_switch_pairs = functions.rapid_switch_pairs;
+        self.dks_bindings = functions.dks_bindings;
+        self.dks_keys = functions.dks_keys;
+        self.mod_tap_bindings = functions.mod_tap_bindings;
+        self.toggle_bindings = functions.toggle_bindings;
     }
 }
 
@@ -191,7 +217,7 @@ pub struct PairStore {
 pub struct SoftwareProfileSlot {
     pub slot: u8,
     pub name: String,
-    pub saved: SavedKeyboardPreset,
+    pub saved: SavedPreset,
 }
 
 impl SoftwareProfileSlot {
@@ -199,7 +225,7 @@ impl SoftwareProfileSlot {
         Self {
             slot,
             name: name.into(),
-            saved: SavedKeyboardPreset::default(),
+            saved: SavedPreset::default(),
         }
     }
 }
@@ -229,6 +255,15 @@ impl Default for DeviceSoftwareProfiles {
             ],
             is_unconfirmed: false,
         }
+    }
+}
+
+impl DeviceSoftwareProfiles {
+    /// The default slots of a mouse.
+    pub fn for_mouse() -> Self {
+        let mut profiles = Self::default();
+        "Desktop".clone_into(&mut profiles.slots[2].name);
+        profiles
     }
 }
 

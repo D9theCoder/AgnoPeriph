@@ -1,15 +1,16 @@
 //! Profile selector shown at the top of every device page.
 //!
-//! Devices with onboard profiles (Lamzu, Logitech) switch slots in hardware. Keyboards with
-//! a single onboard slot (ATK RS7) get four host-managed presets whose full state (per-key
-//! actuation & Rapid Trigger, dead zones, paired/advanced keys, lighting, and keyboard config)
-//! is diffed and pushed through [`crate::backend::PeripheralService`] when switched.
+//! Devices with onboard profiles (Lamzu, Logitech) switch slots in hardware. Hall Effect
+//! keyboards and mice without them get four host-managed presets whose full state (per-key
+//! actuation & Rapid Trigger, dead zones, paired/advanced keys, sensor, buttons, lighting, and
+//! keyboard config) is diffed and pushed through [`crate::backend::PeripheralService`] when switched.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agnoperiph_core::{
-    CoreError, DeviceId, DksBinding, ExportedProfile, KeyCode, KeyIndex, ProfileSlot,
-    RapidTriggerConfig, TravelHundredthsMm,
+    CoreError, DeviceId, ExportedProfile, KeyCode, KeyIndex, ProfileSlot, RapidTriggerConfig,
+    TravelHundredthsMm,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -28,12 +29,13 @@ use gpui_kit::*;
 
 use crate::app::{AfterApply, AgnoPeriphApp, WriteJob};
 use crate::backend::{
-    ActuationTarget, ApplyError, DKS_KEY_CLASS, DKS_KEY_ID_BASE, DeviceSnapshot, SettingChange,
-    TAP_DANCE_READ, dks_key,
+    ActuationTarget, ApplyError, DeviceSnapshot, PointerChange, SettingChange, TAP_DANCE_READ,
+    dks_key, occupied_advanced_keys,
 };
 use crate::design::dp;
-use crate::draft::EditKey;
-use crate::game_profiles::SavedKeyboardPreset;
+use crate::draft::{DeviceDraft, EditKey};
+use crate::game_profiles::SavedPreset;
+use crate::key_functions::KeyFunctions;
 use crate::profile_io::{ImportPreview, export_file_name, export_json, stage_import};
 use crate::quick_presets::QuickPreset;
 use crate::widgets::{segment, segmented};
@@ -45,70 +47,20 @@ use crate::widgets::{segment, segmented};
 /// never trips exclusive-key validation. Per-key actuation and Rapid Trigger changes use
 /// single-key writes for only the differing keys—fast and without erasing flash.
 pub(crate) fn preset_changes_for(
-    preset: &SavedKeyboardPreset,
+    preset: &SavedPreset,
     current: &DeviceSnapshot,
     own_code: impl Fn(KeyIndex) -> Option<KeyCode>,
 ) -> Vec<SettingChange> {
-    let mut changes = Vec::new();
-    // A key left pointing to a cleared slot would send nothing.
-    let free_key = |changes: &mut Vec<SettingChange>, key: KeyIndex| {
-        if let Some(code) = own_code(key) {
-            changes.push(SettingChange::KeyBinding {
-                layer: 0,
-                key,
-                code,
-            });
-        }
-    };
-    let keeps_dks = |binding: &DksBinding| {
-        let saved = preset.dks_keys.get(&binding.key.value()).copied();
-        preset.dks_bindings.contains(binding)
-            && (saved.is_none() || saved == dks_key(current, binding.key))
-    };
+    let mut changes = sensor_changes_for(preset, current);
 
     if let Some(he) = &current.hall_effect {
         let cur = &he.snapshot;
+        let functions = preset.key_functions();
 
         // 1. Clear advanced/paired functions that do not belong in the target preset.
         //    Even when `preset` is brand-new/unconfigured, switching into it clears
         //    leftover SOCD / RS / DKS / MT / TGL from the previous profile.
-        let mut cleared_socd = false;
-        if !cur.socd_pairs.is_empty() && cur.socd_pairs != preset.socd_pairs {
-            changes.push(SettingChange::Socd(Vec::new()));
-            cleared_socd = true;
-        }
-        let mut cleared_rs = false;
-        if !cur.rapid_switch_pairs.is_empty() && cur.rapid_switch_pairs != preset.rapid_switch_pairs
-        {
-            changes.push(SettingChange::RapidSwitch(Vec::new()));
-            cleared_rs = true;
-        }
-        for existing in &cur.dks_bindings {
-            if !keeps_dks(existing) {
-                if let Some(key) = dks_key(current, existing.key) {
-                    free_key(&mut changes, key);
-                }
-                changes.push(SettingChange::ClearDks { slot: existing.key });
-            }
-        }
-        for existing in &cur.mod_tap_bindings {
-            if !preset.mod_tap_bindings.contains(existing) {
-                free_key(&mut changes, existing.key);
-                changes.push(SettingChange::ClearModTap {
-                    slot: existing.slot,
-                    key: existing.key,
-                });
-            }
-        }
-        for existing in &cur.toggle_bindings {
-            if !preset.toggle_bindings.contains(existing) {
-                free_key(&mut changes, existing.key);
-                changes.push(SettingChange::ClearToggleKey {
-                    slot: existing.slot,
-                    key: existing.key,
-                });
-            }
-        }
+        changes.extend(functions.clearing_changes(current, own_code));
 
         // 2. Dead zones (only when saved and different from current).
         if let (Some(top), Some(bottom)) = (preset.top_deadzone, preset.bottom_deadzone) {
@@ -166,41 +118,7 @@ pub(crate) fn preset_changes_for(
         }
 
         // 4. Write the target preset's paired / advanced keys (after all clears above).
-        if !preset.socd_pairs.is_empty() && (cleared_socd || cur.socd_pairs != preset.socd_pairs) {
-            changes.push(SettingChange::Socd(preset.socd_pairs.clone()));
-        }
-        if !preset.rapid_switch_pairs.is_empty()
-            && (cleared_rs || cur.rapid_switch_pairs != preset.rapid_switch_pairs)
-        {
-            changes.push(SettingChange::RapidSwitch(
-                preset.rapid_switch_pairs.clone(),
-            ));
-        }
-        for target in &preset.dks_bindings {
-            if !cur.dks_bindings.contains(target) || !keeps_dks(target) {
-                changes.push(SettingChange::Dks(target.clone()));
-                if let Some(&key) = preset.dks_keys.get(&target.key.value())
-                    && let Ok(slot) = u8::try_from(target.key.value())
-                    && current.keymap.is_some()
-                {
-                    changes.push(SettingChange::KeyBinding {
-                        layer: 0,
-                        key,
-                        code: KeyCode::new(DKS_KEY_CLASS, DKS_KEY_ID_BASE.saturating_add(slot)),
-                    });
-                }
-            }
-        }
-        for target in &preset.mod_tap_bindings {
-            if !cur.mod_tap_bindings.contains(target) {
-                changes.push(SettingChange::ModTap(*target));
-            }
-        }
-        for target in &preset.toggle_bindings {
-            if !cur.toggle_bindings.contains(target) {
-                changes.push(SettingChange::ToggleKey(*target));
-            }
-        }
+        changes.extend(functions.writing_changes(current));
     }
 
     // 5. Lighting zones (only changed zones).
@@ -233,6 +151,45 @@ pub(crate) fn preset_changes_for(
     changes
 }
 
+/// Sensor and button writes that turn `current` into `preset`. A preset that never held a
+/// mouse's settings changes nothing.
+fn sensor_changes_for(preset: &SavedPreset, current: &DeviceSnapshot) -> Vec<SettingChange> {
+    let mut draft = DeviceDraft::default();
+    if let (Some(target), Some(state)) = (&preset.pointer, &current.pointer) {
+        draft.pointer.stage(target, state);
+    }
+    if let Some(target) = &preset.buttons {
+        draft.buttons = target
+            .bindings
+            .iter()
+            .map(|binding| (binding.button, binding.action))
+            .collect();
+    }
+    draft.normalize(current);
+    let mut changes: Vec<SettingChange> = draft
+        .setting_changes(current)
+        .into_iter()
+        .map(|(_, change)| change)
+        .collect();
+    let (Some(target), Some(state)) = (&preset.pointer, &current.pointer) else {
+        return changes;
+    };
+    let wanted = target.active_dpi_stage;
+    let stages = changes.iter_mut().find_map(|change| match change {
+        SettingChange::Pointer(PointerChange::DpiStages { active, .. }) => Some(active),
+        _ => None,
+    });
+    if let Some(active) = stages {
+        *active = wanted;
+    } else if wanted != state.snapshot.active_dpi_stage {
+        changes.insert(
+            0,
+            SettingChange::Pointer(PointerChange::ActiveDpiStage(wanted)),
+        );
+    }
+    changes
+}
+
 /// Adds `key` to the group of keys that get `value`, starting one if needed.
 fn group_key<V: PartialEq>(groups: &mut Vec<(V, Vec<KeyIndex>)>, value: V, key: KeyIndex) {
     match groups.iter_mut().find(|(v, _)| *v == value) {
@@ -242,8 +199,8 @@ fn group_key<V: PartialEq>(groups: &mut Vec<(V, Vec<KeyIndex>)>, value: V, key: 
 }
 
 /// Captures the device's complete current state into a software preset.
-pub(crate) fn capture_preset(device: &DeviceSnapshot) -> SavedKeyboardPreset {
-    let mut preset = SavedKeyboardPreset::default();
+pub(crate) fn capture_preset(device: &DeviceSnapshot) -> SavedPreset {
+    let mut preset = SavedPreset::default();
     if let Some(he) = &device.hall_effect {
         preset.has_hall_effect = true;
         preset.key_configs.clone_from(&he.snapshot.keys);
@@ -257,23 +214,13 @@ pub(crate) fn capture_preset(device: &DeviceSnapshot) -> SavedKeyboardPreset {
             preset.top_deadzone = key.top_deadzone;
             preset.bottom_deadzone = key.bottom_deadzone;
         }
-        preset.socd_pairs.clone_from(&he.snapshot.socd_pairs);
-        preset
-            .rapid_switch_pairs
-            .clone_from(&he.snapshot.rapid_switch_pairs);
-        preset.dks_bindings.clone_from(&he.snapshot.dks_bindings);
-        preset.dks_keys = he
-            .snapshot
-            .dks_bindings
-            .iter()
-            .filter_map(|b| Some((b.key.value(), dks_key(device, b.key)?)))
-            .collect();
-        preset
-            .mod_tap_bindings
-            .clone_from(&he.snapshot.mod_tap_bindings);
-        preset
-            .toggle_bindings
-            .clone_from(&he.snapshot.toggle_bindings);
+        preset.set_key_functions(KeyFunctions::of(device));
+    }
+    if let Some(pointer) = &device.pointer {
+        preset.pointer = Some(pointer.snapshot.clone());
+    }
+    if let Some(buttons) = &device.buttons {
+        preset.buttons = Some(buttons.snapshot.clone());
     }
     if let Some(rgb) = &device.rgb {
         preset.rgb_zones.clone_from(&rgb.snapshot.zones);
@@ -289,11 +236,13 @@ const RS7_DKS_SLOTS: u16 = 20;
 
 /// Keeps what `saved` holds for each part of `device` that couldn't be read, so that one
 /// lost reply never empties that part of the preset.
-fn keep_unread(
-    preset: &mut SavedKeyboardPreset,
-    saved: &SavedKeyboardPreset,
-    device: &DeviceSnapshot,
-) {
+fn keep_unread(preset: &mut SavedPreset, saved: &SavedPreset, device: &DeviceSnapshot) {
+    if device.pointer.is_none() {
+        preset.pointer.clone_from(&saved.pointer);
+    }
+    if device.buttons.is_none() {
+        preset.buttons.clone_from(&saved.buttons);
+    }
     if device.rgb.is_none() {
         preset.rgb_zones.clone_from(&saved.rgb_zones);
     }
@@ -316,7 +265,7 @@ fn keep_unread(
 
 /// Fills in the keys of DKS slots in a preset saved before presets recorded them. Such a
 /// preset relied on the key staying bound across every preset.
-fn adopt_dks_keys(preset: &mut SavedKeyboardPreset, bound: &[(u16, KeyIndex)]) -> bool {
+fn adopt_dks_keys(preset: &mut SavedPreset, bound: &[(u16, KeyIndex)]) -> bool {
     let before = preset.dks_keys.len();
     for (slot, key) in bound {
         if preset.dks_bindings.iter().any(|b| b.key.value() == *slot) {
@@ -369,10 +318,21 @@ impl AgnoPeriphApp {
 
     /// Stages every supported section of an imported profile.
     pub fn import_profile(&mut self, profile: ExportedProfile, cx: &mut Context<Self>) {
+        let own_codes: BTreeMap<KeyIndex, KeyCode> = self
+            .selected_raw()
+            .into_iter()
+            .flat_map(|raw| {
+                occupied_advanced_keys(raw)
+                    .into_keys()
+                    .filter_map(|key| Some((key, self.own_key_code(raw, key)?)))
+            })
+            .collect();
         self.edit_draft(
             EditKey::Bulk,
             false,
-            move |draft, raw| stage_import(&profile, raw, draft),
+            move |draft, raw| {
+                stage_import(&profile, raw, &|key| own_codes.get(&key).copied(), draft);
+            },
             cx,
         );
     }
@@ -522,7 +482,7 @@ impl AgnoPeriphApp {
                 return;
             }
             Some(device) if !device.has_preset_data() => Some(CoreError::Validation(
-                "the keyboard’s settings couldn’t be read; refresh and try again".to_owned(),
+                "the device’s settings couldn’t be read; refresh and try again".to_owned(),
             )),
             Some(_) => None,
         };
@@ -565,9 +525,8 @@ impl AgnoPeriphApp {
             return;
         };
         if self.config.is_switch_unconfirmed(device)
-            || snapshot.profiles.is_some()
             || !snapshot.has_preset_data()
-            || !snapshot.capabilities.has_hall_effect()
+            || !snapshot.has_software_presets()
             || snapshot
                 .warnings
                 .iter()
@@ -614,7 +573,7 @@ impl AgnoPeriphApp {
     ) {
         if self
             .device(device)
-            .is_some_and(|d| d.profiles.is_none() && d.has_preset_data())
+            .is_some_and(|d| d.has_software_presets() && d.has_preset_data())
         {
             self.config.ensure_software_profiles(device);
         }
@@ -693,12 +652,13 @@ fn render_profile_tools(
         .size(dp(30.))
         .icon(Icon::new(IconName::Ellipsis))
         .accessibility_label("Profile file actions")
-        .tooltip("Import or export a profile file")
+        .tooltip("Import, export or report")
         .disabled(busy)
         .dropdown_menu(move |menu, _, _| {
             let import = file_entity.clone();
             let export = file_entity.clone();
             let diag = file_entity.clone();
+            let report = file_entity.clone();
             menu.item(
                 PopupMenuItem::new("Import from JSON…")
                     .icon(Icon::new(IconName::Download))
@@ -721,6 +681,13 @@ fn render_profile_tools(
                         let _ = diag.update(cx, |this, cx| this.copy_diagnostics(window, cx));
                     }),
             )
+            .item(
+                PopupMenuItem::new("Report this device…")
+                    .icon(Icon::new(IconName::Bug))
+                    .on_click(move |_, window, cx| {
+                        let _ = report.update(cx, |this, cx| this.open_device_report(window, cx));
+                    }),
+            )
         });
     h_flex()
         .id("profile-tools")
@@ -731,7 +698,7 @@ fn render_profile_tools(
 
 /// Whether the device has onboard or app-managed slots to switch between.
 fn has_slots(device: &DeviceSnapshot) -> bool {
-    device.profiles.is_some() || device.capabilities.has_hall_effect()
+    device.profiles.is_some() || device.has_software_presets()
 }
 
 /// Quick presets and file actions for the device header, when there is no slot row.
@@ -996,7 +963,7 @@ mod tests {
         ActuationTarget, DeviceSnapshot, MOCK_KEYBOARD_ID, MockPeripheralService,
         PeripheralService, SettingChange,
     };
-    use crate::game_profiles::SavedKeyboardPreset;
+    use crate::game_profiles::SavedPreset;
 
     const KEY_Q: u16 = 2 * 16 + 1;
     const KEY_E: u16 = 2 * 16 + 3;
@@ -1034,9 +1001,9 @@ mod tests {
     #[test]
     fn presets_from_older_versions_learn_their_dks_keys() {
         let binding = DksBinding::new(KeyIndex::new(2), [None; 4]);
-        let mut preset = SavedKeyboardPreset {
+        let mut preset = SavedPreset {
             dks_bindings: vec![binding],
-            ..SavedKeyboardPreset::default()
+            ..SavedPreset::default()
         };
         let bound = [(1, KeyIndex::new(30)), (2, KeyIndex::new(33))];
 

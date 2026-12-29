@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::{Duration, Instant};
 
 use agnoperiph_core::{
-    BatteryStatus, Brightness, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs,
-    DeviceId, DeviceInfo, DeviceRegistry, DksBinding, DpiStage, HallEffectCapabilities,
-    HallEffectSnapshot, KeyCode, KeyHallEffectConfig, KeyIndex, KeyTravelSample,
-    KeyboardConfigCapabilities, KeyboardConfigSnapshot, KeymapCapabilities, KeymapSnapshot,
-    LiftOffDistance, MacroCapabilities, MacroSlot, ModTapBinding, Peripheral, PointerCapabilities,
-    PointerSnapshot, PollingRateHz, ProfileCapabilities, ProfileSlot, ProfileSnapshot,
-    RapidSwitchPair, RapidTriggerConfig, RgbCapabilities, RgbEffect, RgbSnapshot, RgbZoneId,
-    SocdPair, ToggleKeyBinding, TravelHundredthsMm,
+    BatteryStatus, Brightness, ButtonBinding, ButtonCapabilities, ButtonSnapshot, Capabilities,
+    ConnectionKind, CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo, DeviceRegistry,
+    DksBinding, DpiStage, HallEffectCapabilities, HallEffectSnapshot, KeyCode, KeyHallEffectConfig,
+    KeyIndex, KeyTravelSample, KeyboardConfigCapabilities, KeyboardConfigSnapshot,
+    KeymapCapabilities, KeymapSnapshot, LiftOffDistance, MacroCapabilities, MacroSlot,
+    ModTapBinding, Peripheral, PointerCapabilities, PointerSnapshot, PollingRateHz,
+    ProfileCapabilities, ProfileSlot, ProfileSnapshot, RapidSwitchPair, RapidTriggerConfig,
+    RgbCapabilities, RgbEffect, RgbSnapshot, RgbZoneId, SocdPair, ToggleKeyBinding,
+    TravelHundredthsMm,
 };
 use agnoperiph_driver_asus::AsusDevice;
 use agnoperiph_driver_atk::{AtkDevice, protocol as atk_protocol};
@@ -48,8 +49,8 @@ mod mock;
 use crate::timing::{FrameCounts, Millis, Span, TimingLog};
 
 pub use mock::{
-    MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID,
-    MockPeripheralService,
+    MOCK_HITSCAN_ID, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID,
+    MOCK_WOOTING_ID, MockPeripheralService,
 };
 
 /// Packet frames retained by the live HID packet inspector.
@@ -65,6 +66,14 @@ const HID_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub struct PointerState {
     pub capabilities: PointerCapabilities,
     pub snapshot: PointerSnapshot,
+}
+
+/// Remappable mouse buttons paired with their current actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ButtonState {
+    pub capabilities: ButtonCapabilities,
+    pub snapshot: ButtonSnapshot,
 }
 
 /// Hall Effect capability limits paired with the keyboard's current per-key configuration.
@@ -191,6 +200,7 @@ pub struct DeviceSnapshot {
     pub info: DeviceInfo,
     pub capabilities: Capabilities,
     pub pointer: Option<PointerState>,
+    pub buttons: Option<ButtonState>,
     pub hall_effect: Option<HallEffectState>,
     pub rgb: Option<RgbState>,
     pub battery: Option<BatteryStatus>,
@@ -222,6 +232,7 @@ impl DeviceSnapshot {
             info,
             capabilities,
             pointer: None,
+            buttons: None,
             hall_effect: None,
             rgb: None,
             battery: None,
@@ -266,6 +277,14 @@ impl DeviceSnapshot {
         }
         !self.capabilities.has_profiles()
             && (!self.capabilities.has_hall_effect() || self.hall_effect.is_some())
+            && (!self.capabilities.has_pointer() || self.pointer.is_some())
+    }
+
+    /// Whether AgnoPeriph keeps this device's presets, because it has no onboard profiles.
+    pub fn has_software_presets(&self) -> bool {
+        self.profiles.is_none()
+            && !self.capabilities.has_profiles()
+            && (self.capabilities.has_hall_effect() || self.capabilities.has_pointer())
     }
 }
 
@@ -273,13 +292,19 @@ impl DeviceSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointerChange {
     ActiveDpiStage(u8),
-    DpiStages { stages: Vec<DpiStage>, active: u8 },
+    DpiStages {
+        stages: Vec<DpiStage>,
+        active: u8,
+    },
     PollingRate(PollingRateHz),
     LiftOffDistance(LiftOffDistance),
     Debounce(DebounceMs),
     MotionSync(bool),
     AngleSnapping(bool),
     RippleControl(bool),
+    /// Idle seconds before the mouse sleeps; `0` means never.
+    SleepTimeout(u16),
+    AngleTuning(i8),
 }
 
 /// Scope of an actuation point change.
@@ -293,6 +318,7 @@ pub enum ActuationTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingChange {
     Pointer(PointerChange),
+    Button(ButtonBinding),
     Actuation {
         target: ActuationTarget,
         point: TravelHundredthsMm,
@@ -836,6 +862,12 @@ pub fn validate_change(snapshot: &DeviceSnapshot, change: &SettingChange) -> Cor
             let pointer = require(snapshot.pointer.as_ref(), "pointer")?;
             validate_pointer_change(pointer, change)
         }
+        SettingChange::Button(ButtonBinding { button, action, .. }) => {
+            let buttons = require(snapshot.buttons.as_ref(), "buttons")?;
+            buttons
+                .capabilities
+                .validate_change(&buttons.snapshot, *button, *action)
+        }
         SettingChange::Actuation { target, point } => {
             let he = require(snapshot.hall_effect.as_ref(), "hall_effect")?;
             if let ActuationTarget::Key(key) = target {
@@ -1107,6 +1139,8 @@ fn validate_pointer_change(pointer: &PointerState, change: &PointerChange) -> Co
                 Err(CoreError::UnsupportedCapability("ripple_control"))
             }
         }
+        PointerChange::SleepTimeout(seconds) => caps.validate_sleep_timeout(*seconds),
+        PointerChange::AngleTuning(degrees) => caps.validate_angle_tuning(*degrees),
     }
 }
 
@@ -1117,6 +1151,11 @@ pub fn apply_change_to_snapshot(snapshot: &mut DeviceSnapshot, change: &SettingC
         SettingChange::Pointer(change) => {
             if let Some(pointer) = snapshot.pointer.as_mut() {
                 apply_pointer_change(&mut pointer.snapshot, change);
+            }
+        }
+        SettingChange::Button(ButtonBinding { button, action, .. }) => {
+            if let Some(buttons) = snapshot.buttons.as_mut() {
+                buttons.snapshot.set(*button, *action);
             }
         }
         SettingChange::Actuation { target, point } => {
@@ -1290,6 +1329,8 @@ fn apply_pointer_change(snapshot: &mut PointerSnapshot, change: &PointerChange) 
         PointerChange::MotionSync(enabled) => snapshot.motion_sync = Some(*enabled),
         PointerChange::AngleSnapping(enabled) => snapshot.angle_snapping = Some(*enabled),
         PointerChange::RippleControl(enabled) => snapshot.ripple_control = Some(*enabled),
+        PointerChange::SleepTimeout(seconds) => snapshot.sleep_timeout_s = Some(*seconds),
+        PointerChange::AngleTuning(degrees) => snapshot.angle_tuning_deg = Some(*degrees),
     }
 }
 
@@ -1311,6 +1352,16 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
                 snapshot,
             })
             .map_err(|err| record("Pointer", err))
+            .ok()
+    });
+    let buttons = peripheral.as_buttons_mut().and_then(|b| {
+        let capabilities = b.button_capabilities();
+        b.read_buttons()
+            .map(|snapshot| ButtonState {
+                capabilities,
+                snapshot,
+            })
+            .map_err(|err| record("Buttons", err))
             .ok()
     });
     let mut hall_effect = peripheral.as_hall_effect_mut().and_then(|he| {
@@ -1390,6 +1441,7 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
         info: peripheral.info().clone(),
         capabilities: peripheral.capabilities(),
         pointer,
+        buttons,
         hall_effect,
         rgb,
         battery,
@@ -1407,17 +1459,55 @@ fn collect_snapshot(peripheral: &mut dyn Peripheral) -> DeviceSnapshot {
 /// Reads back what a successful write left on the device.
 ///
 /// A full read of a mouse is dozens of round trips, most of them macro slots, which made
-/// every sensor change pause. A pointer write can't alter those, so only the pointer is
-/// read again, unless that isn't enough to trust the rest.
+/// every sensor change pause. A pointer or button write can't alter those, so only the
+/// written part is read again, unless that isn't enough to trust the rest.
 fn read_back(
     peripheral: &mut dyn Peripheral,
     previous: &DeviceSnapshot,
-    is_pointer_only: bool,
+    scope: ReadBackScope,
 ) -> DeviceSnapshot {
-    is_pointer_only
-        .then(|| reread_pointer(peripheral, previous))
-        .flatten()
-        .unwrap_or_else(|| collect_snapshot(peripheral))
+    match scope {
+        ReadBackScope::Everything => None,
+        ReadBackScope::Pointer => reread_pointer(peripheral, previous),
+        ReadBackScope::PointerAndButtons => {
+            reread_pointer(peripheral, previous).and_then(|next| reread_buttons(peripheral, next))
+        }
+    }
+    .unwrap_or_else(|| collect_snapshot(peripheral))
+}
+
+/// What a set of writes can have altered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBackScope {
+    Pointer,
+    PointerAndButtons,
+    Everything,
+}
+
+impl ReadBackScope {
+    fn of(changes: &[SettingChange]) -> Self {
+        let mut scope = Self::Pointer;
+        for change in changes {
+            match change {
+                SettingChange::Pointer(_) => {}
+                SettingChange::Button(_) => scope = Self::PointerAndButtons,
+                _ => return Self::Everything,
+            }
+        }
+        scope
+    }
+}
+
+fn reread_buttons(
+    peripheral: &mut dyn Peripheral,
+    mut next: DeviceSnapshot,
+) -> Option<DeviceSnapshot> {
+    let buttons = peripheral.as_buttons_mut()?;
+    next.buttons = Some(ButtonState {
+        capabilities: buttons.button_capabilities(),
+        snapshot: buttons.read_buttons().ok()?,
+    });
+    Some(next)
 }
 
 /// `previous` with a fresh pointer state. `None` when something was already missing, a
@@ -1474,7 +1564,12 @@ fn apply_to_peripheral(peripheral: &mut dyn Peripheral, change: &SettingChange) 
                 PointerChange::MotionSync(enabled) => pointer.set_motion_sync(*enabled),
                 PointerChange::AngleSnapping(enabled) => pointer.set_angle_snapping(*enabled),
                 PointerChange::RippleControl(enabled) => pointer.set_ripple_control(*enabled),
+                PointerChange::SleepTimeout(seconds) => pointer.set_sleep_timeout(*seconds),
+                PointerChange::AngleTuning(degrees) => pointer.set_angle_tuning(*degrees),
             }
+        }
+        SettingChange::Button(ButtonBinding { button, action, .. }) => {
+            require(peripheral.as_buttons_mut(), "buttons")?.set_button(*button, *action)
         }
         SettingChange::Actuation { target, point } => {
             let he = require(peripheral.as_hall_effect_mut(), "hall_effect")?;
@@ -1986,12 +2081,12 @@ impl LiveHidService {
     }
 
     /// Syncs the cached snapshot with the device's onboard settings and returns it with
-    /// whether it changed. `None` when there is nothing to read from. A `timed_as` name
-    /// records the read in the timing log under that operation.
+    /// whether it changed. `None` when there is nothing to read from. `for_switch`
+    /// reads all that a preset holds, and records the read in the timing log.
     fn sync_onboard_state(
         &self,
         device: &DeviceId,
-        timed_as: Option<&'static str>,
+        for_switch: bool,
     ) -> CoreResult<Option<(DeviceSnapshot, bool)>> {
         let queued = Instant::now();
         let _bus = self.share_bus();
@@ -2013,7 +2108,7 @@ impl LiveHidService {
         }
 
         let sink = Arc::clone(&target.sink);
-        let mut span = timed_as.map(|op| self.timed(op, &sink.frames, queued, dry_run));
+        let mut span = for_switch.then(|| self.timed("switch_read", &sink.frames, queued, dry_run));
         if let Some(span) = span.as_mut() {
             span.text("device", &target.snapshot.info.model_name);
         }
@@ -2023,7 +2118,7 @@ impl LiveHidService {
             .expect("checked Some above");
         // Committed only as a whole, so a change read before a failure is reported again.
         let mut next = target.snapshot.clone();
-        if let Err(err) = read_onboard_state(peripheral, &mut next) {
+        if let Err(err) = read_onboard_state(peripheral, &mut next, for_switch) {
             // Drop the stale handle so the next check reopens it.
             target.peripheral = None;
             return Err(err);
@@ -2074,9 +2169,13 @@ fn unless_stale<T>(read: CoreResult<T>) -> CoreResult<Option<T>> {
 }
 
 /// Reads into `next` the settings users can change on the device itself.
+///
+/// `for_switch` also reads the sensor of a mouse whose presets AgnoPeriph keeps, because its
+/// own buttons change the DPI stage. The regular check leaves that out to let the mouse sleep.
 fn read_onboard_state(
     peripheral: &mut dyn Peripheral,
     next: &mut DeviceSnapshot,
+    for_switch: bool,
 ) -> CoreResult<()> {
     if let Some(rgb) = peripheral.as_rgb_mut() {
         let capabilities = rgb.rgb_capabilities();
@@ -2108,7 +2207,8 @@ fn read_onboard_state(
             });
         }
     }
-    if next.profiles == previous_profiles {
+    let has_switched = next.profiles != previous_profiles;
+    if !(has_switched || for_switch && next.has_software_presets()) {
         return Ok(());
     }
 
@@ -2116,6 +2216,20 @@ fn read_onboard_state(
         let capabilities = pointer.pointer_capabilities();
         if let Some(snapshot) = unless_stale(pointer.read_pointer_state())? {
             next.pointer = Some(PointerState {
+                capabilities,
+                snapshot,
+            });
+        }
+    }
+
+    if !has_switched {
+        return Ok(());
+    }
+
+    if let Some(buttons) = peripheral.as_buttons_mut() {
+        let capabilities = buttons.button_capabilities();
+        if let Some(snapshot) = unless_stale(buttons.read_buttons())? {
+            next.buttons = Some(ButtonState {
                 capabilities,
                 snapshot,
             });
@@ -2473,14 +2587,14 @@ impl PeripheralService for LiveHidService {
 
     fn sync_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
         Ok(self
-            .sync_onboard_state(device, None)?
+            .sync_onboard_state(device, false)?
             .and_then(|(snapshot, has_changed)| has_changed.then_some(snapshot)))
     }
 
     fn read_hardware_state(&self, device: &DeviceId) -> CoreResult<Option<DeviceSnapshot>> {
         // Only a software profile switch asks for this, right before its writes.
         Ok(self
-            .sync_onboard_state(device, Some("switch_read"))?
+            .sync_onboard_state(device, true)?
             .map(|(snapshot, _)| snapshot))
     }
 }
@@ -2619,7 +2733,7 @@ impl LiveHidService {
                 .as_deref_mut()
                 .expect("checked Some above"),
             &target.snapshot,
-            matches!(change, SettingChange::Pointer(_)),
+            ReadBackScope::of(std::slice::from_ref(change)),
         );
         if is_polling_rate_change || has_disconnect_warning(&snapshot) {
             // Device briefly disconnected / re-enumerated (e.g. polling rate change): close the
@@ -2659,9 +2773,7 @@ impl LiveHidService {
         }
 
         let total = changes.len();
-        let is_pointer_only = changes
-            .iter()
-            .all(|change| matches!(change, SettingChange::Pointer(_)));
+        let read_back_scope = ReadBackScope::of(&changes);
         let queued = Instant::now();
         let _bus = self.share_bus();
         let (slot, dry_run) = match self.lookup(device) {
@@ -2876,7 +2988,7 @@ impl LiveHidService {
                 .as_deref_mut()
                 .expect("checked Some above"),
             &target.snapshot,
-            is_pointer_only,
+            read_back_scope,
         );
         if polling_rate_changed || has_disconnect_warning(&snapshot) {
             target.peripheral = None;
@@ -2912,6 +3024,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
+    use agnoperiph_core::{ButtonAction, ButtonBinding, ButtonId};
     use agnoperiph_core::{DpiValue, RgbColor, TravelHundredthsMm};
     use agnoperiph_driver_atk::protocol as atk;
     use agnoperiph_driver_lamzu::{atlantis, crystall};
@@ -3874,6 +3987,17 @@ mod tests {
         read(atlantis::flash::MOTION_SYNC, &byte(motion_sync));
         read(atlantis::flash::ANGLE_SNAPPING, &byte(0));
         read(atlantis::flash::RIPPLE_CONTROL, &byte(0));
+        read(atlantis::flash::SLEEP, &byte(6));
+    }
+
+    /// Queues the replies of one `read_buttons`: the factory assignments except for `back`.
+    fn push_lamzu_buttons(mock: &mut MockHidTransport, back: [u8; 2]) {
+        let table = [[1, 1], [1, 2], [1, 4], back, [1, 0x10], [2, 1]];
+        for (address, [class, value]) in (0x60u16..).step_by(4).zip(table) {
+            let record = atlantis::seal_field(&[class, value, 0]);
+            let reply = atlantis::encode_request(atlantis::Command::ReadFlash, address, &record);
+            mock.push_input_response(reply.unwrap().to_vec());
+        }
     }
 
     fn push_lamzu_reply(mock: &mut MockHidTransport, command: atlantis::Command, payload: &[u8]) {
@@ -3885,6 +4009,7 @@ mod tests {
     fn push_lamzu_full_read(mock: &mut MockHidTransport, profile: u8, motion_sync: u8) {
         push_lamzu_reply(mock, atlantis::Command::ReadBattery, &[73, 0, 0x0F, 0xA0]);
         push_lamzu_pointer(mock, motion_sync);
+        push_lamzu_buttons(mock, [1, 8]);
         push_lamzu_reply(mock, atlantis::Command::ReadActiveProfile, &[profile]);
         push_lamzu_empty_macros(mock);
     }
@@ -3977,8 +4102,8 @@ mod tests {
         assert_eq!(snapshot.battery.unwrap().percentage, Some(73));
         assert_eq!(snapshot.warnings, []);
         let sent = sent_frames(&service);
-        // One write, the profile number and twelve pointer fields.
-        assert_eq!(sent.len(), 14, "{sent:?}");
+        // One write, the profile number and thirteen pointer fields.
+        assert_eq!(sent.len(), 15, "{sent:?}");
         let key_map = crystall::layout::KEY_FUN_MAP..0xA0;
         assert!(
             sent.iter().all(|&(command, address)| {
@@ -4002,6 +4127,34 @@ mod tests {
 
         assert_eq!(snapshot.profiles.unwrap().snapshot.active_slot.index(), 1);
         assert_eq!(macro_reads(&service), 32);
+    }
+
+    #[test]
+    fn a_button_write_reads_back_the_buttons_and_skips_the_macros() {
+        let (service, id) = lamzu_service(|mock| {
+            let disabled = atlantis::seal_field(&[0, 0, 0]);
+            let push = |mock: &mut MockHidTransport, command| {
+                let frame = atlantis::encode_request(command, 0x6C, &disabled).unwrap();
+                mock.push_input_response(frame.to_vec());
+            };
+            // The driver checks the table, writes one record and reads that record back.
+            push_lamzu_buttons(mock, [1, 8]);
+            push(mock, atlantis::Command::WriteFlash);
+            push(mock, atlantis::Command::ReadFlash);
+            push_lamzu_reply(mock, atlantis::Command::ReadActiveProfile, &[0]);
+            push_lamzu_pointer(mock, 0);
+            push_lamzu_buttons(mock, [0, 0]);
+        });
+
+        let binding = ButtonBinding::new(ButtonId::Back, ButtonAction::Disabled);
+        let snapshot = service.apply(&id, SettingChange::Button(binding)).unwrap();
+
+        assert_eq!(snapshot.warnings, []);
+        assert_eq!(
+            snapshot.buttons.unwrap().snapshot.action(ButtonId::Back),
+            Some(ButtonAction::Disabled)
+        );
+        assert_eq!(macro_reads(&service), 0);
     }
 
     #[test]
@@ -4074,6 +4227,7 @@ mod tests {
         let (service, id) = lamzu_service(|mock| {
             push_lamzu_reply(mock, atlantis::Command::ReadActiveProfile, &[1]);
             push_lamzu_pointer(mock, 0);
+            push_lamzu_buttons(mock, [1, 8]);
             push_lamzu_empty_macros(mock);
         });
 

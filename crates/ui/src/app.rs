@@ -36,7 +36,9 @@ use crate::design::{Accent, DISPLAY_FONT, dp};
 use crate::device_watch::DeviceWatch;
 use crate::dirty_bar::ParkedDraft;
 use crate::draft::{ChangeId, DeviceDraft, DraftHistory};
-use crate::game_profiles::{ActiveProcessWatcher, AppConfig, ConfigLoadError, DetectedGame, Focus};
+use crate::game_profiles::{
+    ActiveProcessWatcher, AppConfig, ConfigLoadError, DetectedGame, DeviceSoftwareProfiles, Focus,
+};
 use crate::key_tester::{KeyTesterView, TesterUi};
 use crate::smooth_scroll::{ScrollIds, SmoothScroll};
 use crate::system::{DetachedSystem, SystemIntegration};
@@ -1129,10 +1131,15 @@ impl AgnoPeriphApp {
     }
 
     fn ensure_presets_for(&mut self, device: &DeviceSnapshot) {
-        if device.has_preset_data()
-            && device.profiles.is_none()
-            && device.capabilities.has_hall_effect()
-        {
+        if !device.has_preset_data() || !device.has_software_presets() {
+            return;
+        }
+        if device.capabilities.has_pointer() {
+            self.config
+                .software_profiles
+                .entry(device.id().as_str().to_owned())
+                .or_insert_with(DeviceSoftwareProfiles::for_mouse);
+        } else {
             self.config.ensure_software_profiles(device.id());
         }
     }
