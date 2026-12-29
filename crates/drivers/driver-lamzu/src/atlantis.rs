@@ -110,6 +110,7 @@ pub mod flash {
     pub const DPI_COLORS: u16 = 44;
     pub const DEBOUNCE_MS: u16 = 169;
     pub const MOTION_SYNC: u16 = 171;
+    pub const SLEEP: u16 = 173;
     pub const ANGLE_SNAPPING: u16 = 175;
     pub const RIPPLE_CONTROL: u16 = 177;
 

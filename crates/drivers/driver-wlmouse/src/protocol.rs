@@ -49,6 +49,8 @@ pub mod cmd {
     pub const READ_BATTERY: u8 = 0x83;
     pub const READ_ACTIVE_PROFILE: u8 = 0x85;
     pub const WRITE_ACTIVE_PROFILE: u8 = 0x05;
+    pub const READ_SLEEP: u8 = 0x87;
+    pub const WRITE_SLEEP: u8 = 0x07;
     pub const READ_DEBOUNCE: u8 = 0x88;
     pub const WRITE_DEBOUNCE: u8 = 0x08;
     pub const READ_PAIRED_PRODUCT: u8 = 0x8B;
@@ -67,6 +69,8 @@ pub mod cmd {
     pub const WRITE_MOTION_SYNC: u8 = 0x09;
     pub const READ_RIPPLE_CONTROL: u8 = 0x8A;
     pub const WRITE_RIPPLE_CONTROL: u8 = 0x0A;
+    pub const READ_ANGLE_TUNING: u8 = 0x94;
+    pub const WRITE_ANGLE_TUNING: u8 = 0x14;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +81,48 @@ pub struct WLmouseProductProfile {
     pub max_polling_hz: u16,
 }
 
+/// Sleep timers that the vendor tool offers, in seconds (`0` = never).
+pub const SLEEP_OPTIONS_S: &[u16] = &[0, 30, 60, 120, 300, 600, 1800];
+/// Second lift-off byte of the Beast X V2: standard tracking.
+pub const LOD_MODE_STANDARD: u8 = 3;
+
+impl WLmouseProductProfile {
+    /// The Beast X V2 has a newer sensor and is the only model with documented button records.
+    pub const fn is_beast_x_v2(&self) -> bool {
+        matches!(self.pid, 0xA856 | 0xA857)
+    }
+
+    pub const fn dpi_bounds(&self) -> (u32, u32, u32) {
+        if self.is_beast_x_v2() {
+            (DPI_MIN, 50_000, 1)
+        } else {
+            (DPI_MIN, DPI_MAX, DPI_STEP)
+        }
+    }
+
+    pub const fn profile_count(&self) -> u8 {
+        if self.is_beast_x_v2() {
+            3
+        } else {
+            PROFILE_COUNT
+        }
+    }
+}
+
 /// Verified WLmouse CompX 64-byte PID catalog (excludes `0xA887` Beast X 4K).
 pub const WLMOUSE_PRODUCTS: &[WLmouseProductProfile] = &[
+    WLmouseProductProfile {
+        pid: 0xA856,
+        model_name: "WLmouse Beast X V2 (Wireless)",
+        connection: ConnectionKind::WirelessDongle24Ghz,
+        max_polling_hz: 8000,
+    },
+    WLmouseProductProfile {
+        pid: 0xA857,
+        model_name: "WLmouse Beast X V2 (Wired)",
+        connection: ConnectionKind::WiredUsb,
+        max_polling_hz: 8000,
+    },
     WLmouseProductProfile {
         pid: 0xA860,
         model_name: "WLmouse Beast G (Wireless)",

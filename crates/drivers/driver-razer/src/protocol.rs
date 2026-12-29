@@ -846,6 +846,23 @@ pub fn cmd_read_charging() -> RazerCommand {
     RazerCommand::new(0x07, 0x84, 0x02, vec![])
 }
 
+pub fn cmd_read_sleep() -> RazerCommand {
+    RazerCommand::new(0x07, 0x83, 0x02, vec![])
+}
+
+pub fn cmd_set_sleep(seconds: u16) -> RazerCommand {
+    RazerCommand::new(0x07, 0x03, 0x02, seconds.to_be_bytes().to_vec())
+}
+
+pub fn decode_sleep(args: &[u8]) -> Option<u16> {
+    args.first_chunk::<2>().copied().map(u16::from_be_bytes)
+}
+
+/// Whole minutes from 1 to 15. The mouse cannot switch the timer off.
+pub fn sleep_options_s() -> Vec<u16> {
+    (1..=15).map(|minutes| minutes * 60).collect()
+}
+
 pub fn cmd_read_dpi(storage: u8) -> RazerCommand {
     RazerCommand::new(0x04, 0x85, 0x07, vec![storage])
 }

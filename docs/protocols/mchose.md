@@ -74,6 +74,7 @@ MCHOSE gaming mice span three distinct wire protocol generations:
 | **Device Info & Battery** | `0x0900` | `[]` | `d[0..2]=vid`, `d[2..4]=pid`, `d[4]=profile_count`, `d[10]=connected`, `d[11]=charging`, `d[12]=battery_pct`, `d[13]=game_mode` |
 | **Firmware Version** | `0x0901` | `[0x00]` | Version bytes (target byte `0x00` required; may be rejected with cmd `0x0000` on some units) |
 | **Settings Block** | `0x0002` | `[]` | `d[0]=profile`, `d[1]=wired(rate_slot<<4\|dpi_ix)`, `d[2]=wireless(rate_slot<<4\|dpi_ix)`, `d[3]=sleep_min`, `d[4]=sleep_mode`, `d[5]=sensor` (bits `0..1`=mode, bit `2`=ripple, bit `3`=angle_snap, bit `4`=motion_sync, bits `5..6`=LOD, bit `7`=glass), `d[6]=angle_tuning (i8)`, `d[7]=left_debounce_ms`, `d[8]=right_debounce_ms`, `d[9..]=extra (preserve verbatim)` |
+| **Buttons** | `0x0001` | `[profile, 0, 6]` | Six records (section 5) |
 | **DPI Table** | `0x0003` | `[profile, axis]` | `d[0]=profile`, `d[1]=axis (0=X,1=Y)`, `d[2]=stage_count`, `d[3]=active_stage`, `d[4]=has_separate_y`, `d[5..17]=6×u16 LE DPI` |
 | **Lift-Off (5-step models)** | `0x0009` | `[profile]` | `d[0]=lod_index` |
 
@@ -106,11 +107,13 @@ MCHOSE gaming mice span three distinct wire protocol generations:
 | **Set Active Profile** | `0x11` | `[0x58, profile_ix]` | Switches active onboard profile (`0..=2`) |
 | **Set Performance** | `0x11` | `[0x42, lod_ix, ripple(0/1/2), linear(0/1/2), motion_sync(0/1/2), 0, 0, mode(0..3), rot_en, rot_val]` | Updates LOD and sensor flags (`0`=leave unchanged, `1`=on, `2`=off) |
 | **Set Auto-Sleep** | `0x11` | `[0x0A, enabled(0/1), minutes]` | Updates auto-sleep timer |
+| **Set Button** | `0x12` | `[0x52, slot, 0, type, a, b, c]` | Assigns one button (section 5). The other bytes of the config blob do not change |
 
 ### V3 Write Commands (`0x4D`)
 | Command | ID (LE) | Data | Effect |
 | --- | --- | --- | --- |
 | **Write Settings Block** | `0x0102` | Full `[profile, wired, wireless, sleep, sleep_mode, sensor, angle, left_db, right_db, extra...]` | Replaces settings block (must echo freshly read `extra` bytes) |
+| **Write Buttons** | `0x0101` | `[profile, 0, 6, records…]` | Replaces the button table (section 5) |
 | **Write DPI Table** | `0x0103` | `[profile, axis, sep_y, stage_count, active_stage, 6×u16 LE DPI]` | Replaces 6-stage DPI table for axis |
 | **Write Single DPI Stage** | `0x0104` | `[profile, stage, axis, dpi_lo, dpi_hi]` | Updates one DPI stage |
 | **Write Lift-Off (5-step)** | `0x0109` | `[profile, lod_index]` | Updates 5-step LOD index |
@@ -134,8 +137,42 @@ MCHOSE gaming mice span three distinct wire protocol generations:
 
 ---
 
-## 5. Evidence Sources
+## 5. Buttons, Sleep Timer and Angle (V2 and V3)
+
+**Sleep timer:** whole minutes, `0` = never. V2 uses `[0x0A, enabled, minutes]`. V3 writes `sleep_min` in the settings block, and `sleep_mode` is `1` only for never.
+
+**Angle:** signed degrees, -30 to 30. V2 uses the last two bytes of `[0x42 …]`: `rot_en = 1` and the angle. V3 writes `angle_tuning` in the settings block.
+
+**V2 buttons.** The records are in the config blob from `p[20]`, 4 bytes each: `[slot << 4 | type, a, b, c]`. Slot order: left, middle, right, forward, back, DPI.
+
+| Type | Value `a b c` |
+| --- | --- |
+| `0` | The button's own function |
+| `1` | `mask 0 0` (`01` left, `02` right, `04` middle, `08` back, `10` forward); wheel up `0 02 0`, wheel down `0 FE 0` |
+| `2` | `modifiers key 0` |
+| `3` | `usage 0 0`, a USB consumer key |
+| `5` | `1` DPI cycle, `2` DPI up, `3` DPI down |
+| `9` | `FF FF FF`: disabled |
+
+**V3 buttons.** Six records follow each other. Slot order: left, right, middle, forward, back, DPI. The first byte is the type, and it decides the length: types `01` and `22` have 3 value bytes, `23` and `24` have 7, and all others have 2.
+
+| Type | Value |
+| --- | --- |
+| `00` | `mask 00`; on the DPI button, `00 00` is DPI cycle |
+| `01` | `00` DPI cycle, `02` DPI up, `03` DPI down, then `00 00` |
+| `05` | `00` wheel up, `01` wheel down, then `00` |
+| `11` | `key 00` |
+| `13` | `modifiers key` |
+| `14` | Consumer usage, low byte first |
+| `FE` | `00 00`: disabled. A new mouse can report `FF` |
+
+The firmware takes the whole V3 table, so the driver sends the other records back as it read them. Macros are shown as "other".
+
+---
+
+## 6. Evidence Sources
 - `OpenMouse-Project/mouse-protocol` (`src/mchose/index.ts`, `src/drivers/mchose/hid.ts`): V2 bit-inverted feature reports `0x11`/`0x12`, command IDs `0x03/0x04/0x06/0x67/0x57/0x58/0x42/0x0A/0x68`, sensor bitmask layout, product table & polling lists.
 - `OpenMouse-Project/mouse-protocol` (`src/mchose/v3.ts`, `src/drivers/mchose/v3-hid.ts`): V3 `0x4D` framing, XOR checksum, LE command IDs `0x0002/0x0003/0x0009/0x0900/0x0102/0x0103/0x0104/0x0109`, asymmetric rate slot mapping, swapped sensor bits, and `extra` byte preservation.
 - `OpenMouse-Project/mouse-protocol` (`src/mchose/a5-gen1.ts`, `src/drivers/mchose/a5-gen1-hid.ts`): VID `0x2023` A5 Pro Max XVI feature protocol.
 - `alexfrih/mchose-linux`: Hardware verification of VID `0x5253` L7 Pro (`0x00B0`) and `0x1020` 8K receiver.
+- Buttons, sleep timer and angle, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/mchose/buttons.ts`, `src/mchose/v3-buttons.ts`, `src/mchose/v3.ts`, `src/mchose/index.ts`, `src/drivers/mchose/hid.ts`, `src/drivers/mchose/v3-hid.ts`. Checked against a simulated device only.

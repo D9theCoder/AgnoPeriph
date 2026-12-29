@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, ChargingState, ConnectionKind, CoreError,
-    CoreResult, DebounceMs, DeviceId, DeviceInfo, DeviceMatchRule, DpiStage, DpiValue,
-    LiftOffDistance, Peripheral, PointerCapabilities, PointerDevice, PointerSnapshot,
-    PollingRateHz, ProfileCapabilities, ProfileInfo, ProfileManager, ProfileMode, ProfileSlot,
-    ProfileSnapshot, VendorKind,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, ChargingState, ConnectionKind, CoreError, CoreResult, DebounceMs,
+    DeviceId, DeviceInfo, DeviceMatchRule, DpiStage, DpiValue, LiftOffDistance, Peripheral,
+    PointerCapabilities, PointerDevice, PointerSnapshot, PollingRateHz, ProfileCapabilities,
+    ProfileInfo, ProfileManager, ProfileMode, ProfileSlot, ProfileSnapshot, VendorKind,
 };
+use agnoperiph_driver_compx::buttons::{self, KeyTable, RECORD_LEN, SIX_BUTTONS};
+use agnoperiph_driver_compx::protocol::{SLEEP_UNIT_S, SLEEP_UNITS_PULSAR, sleep_options_s};
 use agnoperiph_transport::{
     FixedReportValidator, GuardedTransport, HidTransport, PacketSink, ReadMatch, ReportKind,
 };
@@ -117,6 +119,26 @@ pub struct AtkMouseDescriptor {
     pub max_dpi_stages: u8,
     pub has_profiles: bool,
     pub lod_encoding: LodEncoding,
+}
+
+impl AtkMouseDescriptor {
+    /// Whether the reference documents button writes for this product. Other ATK mice may use the
+    /// same table, but nobody confirmed it.
+    pub const fn has_button_table(&self) -> bool {
+        self.vid == VGN_COMPX_VID && matches!(self.pid, 0xFB56 | 0xFB57 | 0xF58C | 0xF58E | 0xF58F)
+    }
+
+    const fn is_vgn_f2(&self) -> bool {
+        self.vid == VGN_COMPX_VID && matches!(self.pid, 0xFB56 | 0xFB57)
+    }
+
+    fn sleep_options_s(&self) -> Vec<u16> {
+        if self.is_vgn_f2() {
+            sleep_options_s(SLEEP_UNITS_PULSAR)
+        } else {
+            vec![30, 60, 120, 300, 600, 1800]
+        }
+    }
 }
 
 /// Verified ATK / VGN / VXE mouse descriptors from `docs/protocols/atk-mice.md`.
@@ -699,6 +721,7 @@ fn build_mouse_pointer_caps(spec: AtkMouseDescriptor) -> PointerCapabilities {
         .with_motion_sync(true)
         .with_angle_snapping(true)
         .with_ripple_control(true)
+        .with_sleep_options_s(spec.sleep_options_s())
 }
 
 impl<T: HidTransport> AtkMouseDevice<T> {
@@ -774,7 +797,8 @@ impl<T: HidTransport> AtkMouseDevice<T> {
         let capabilities = Capabilities::empty()
             .with_pointer(true)
             .with_battery(true)
-            .with_profiles(spec.has_profiles);
+            .with_profiles(spec.has_profiles)
+            .with_buttons(spec.has_button_table());
 
         let mut dev = Self {
             transport: guarded,
@@ -899,6 +923,18 @@ impl<T: HidTransport> Peripheral for AtkMouseDevice<T> {
             .has_profiles
             .then_some(self as &mut dyn ProfileManager)
     }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        self.capabilities
+            .has_buttons()
+            .then_some(self as &dyn ButtonController)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
+        self.capabilities
+            .has_buttons()
+            .then_some(self as &mut dyn ButtonController)
+    }
 }
 
 impl<T: HidTransport> BatteryMonitor for AtkMouseDevice<T> {
@@ -990,6 +1026,9 @@ impl<T: HidTransport> PointerDevice for AtkMouseDevice<T> {
         if let Some(ms) = adv.get(2..4).and_then(|s| unpack_scalar(s[0], s[1])) {
             snap = snap.with_motion_sync(ms != 0);
         }
+        if let Some(units) = adv.get(4..6).and_then(|s| unpack_scalar(s[0], s[1])) {
+            snap = snap.with_sleep_timeout_s(u16::from(units) * SLEEP_UNIT_S);
+        }
         if let Some(asnap) = adv.get(6..8).and_then(|s| unpack_scalar(s[0], s[1])) {
             snap = snap.with_angle_snapping(asnap != 0);
         }
@@ -1002,16 +1041,26 @@ impl<T: HidTransport> PointerDevice for AtkMouseDevice<T> {
 
     fn set_dpi_stages(&mut self, stages: &[DpiStage], active_ix: u8) -> CoreResult<()> {
         self.pointer_caps.validate_dpi_stages(stages, active_ix)?;
-        let count = u8::try_from(stages.len()).unwrap_or(1);
+        // Every record is checked before the first write. The sensors store coarser steps above
+        // 30,000 DPI, and a value between two steps must not be rounded without notice.
+        let mut records = Vec::with_capacity(stages.len());
+        for stage in stages {
+            let (x, y) = (stage.x.value(), stage.effective_y().value());
+            let record = encode_dpi_stage(self.spec.sensor, x, y);
+            if decode_dpi_stage(self.spec.sensor, &record) != Some((x, y)) {
+                return Err(CoreError::OutOfRange {
+                    field: "dpi",
+                    actual: format!("{x} x {y}"),
+                    expected: "a step that this sensor can store (100 above 30,000 DPI)".to_owned(),
+                });
+            }
+            records.push(record);
+        }
+        let count = u8::try_from(records.len()).unwrap_or(1);
         self.write_scalar(reg::DPI_STAGE_COUNT, count)?;
-        for (ix, stage) in stages.iter().enumerate() {
-            let addr = reg::DPI_STAGES + u16::try_from(ix).unwrap_or(0) * 4;
-            let encoded = encode_dpi_stage(
-                self.spec.sensor,
-                stage.x.value(),
-                stage.effective_y().value(),
-            );
-            self.exchange(encode_frame(cmd::WRITE_EEPROM, addr, &encoded)?, true)?;
+        for (ix, record) in (0u16..).zip(&records) {
+            let address = reg::DPI_STAGES + ix * 4;
+            self.exchange(encode_frame(cmd::WRITE_EEPROM, address, record)?, true)?;
         }
         self.write_scalar(reg::ACTIVE_DPI_STAGE, active_ix)?;
         Ok(())
@@ -1067,6 +1116,52 @@ impl<T: HidTransport> PointerDevice for AtkMouseDevice<T> {
     fn set_ripple_control(&mut self, enabled: bool) -> CoreResult<()> {
         self.write_scalar(reg::RIPPLE_CONTROL, u8::from(enabled))
     }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let units = u8::try_from(seconds / SLEEP_UNIT_S).unwrap_or(u8::MAX);
+        self.write_scalar(reg::SLEEP_TIMEOUT, units)
+    }
+}
+
+impl<T: HidTransport> KeyTable for AtkMouseDevice<T> {
+    fn read_record(&mut self, address: u16) -> CoreResult<Vec<u8>> {
+        self.read_eeprom(address, 4)
+    }
+
+    fn write_record(&mut self, address: u16, record: &[u8; RECORD_LEN]) -> CoreResult<()> {
+        self.exchange(encode_frame(cmd::WRITE_EEPROM, address, record)?, true)?;
+        Ok(())
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.transport.is_dry_run()
+    }
+}
+
+impl<T: HidTransport> ButtonController for AtkMouseDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        let mut actions = ButtonAction::BASIC.to_vec();
+        if !self.spec.is_vgn_f2() {
+            actions.extend([
+                ButtonAction::ScrollUp,
+                ButtonAction::ScrollDown,
+                ButtonAction::ScrollLeft,
+                ButtonAction::ScrollRight,
+            ]);
+        }
+        ButtonCapabilities::new(SIX_BUTTONS.to_vec(), actions)
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let capabilities = self.button_capabilities();
+        buttons::read_buttons(self, &capabilities)
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let capabilities = self.button_capabilities();
+        buttons::set_button(self, &capabilities, button, action)
+    }
 }
 
 impl<T: HidTransport> ProfileManager for AtkMouseDevice<T> {
@@ -1093,6 +1188,10 @@ impl<T: HidTransport> ProfileManager for AtkMouseDevice<T> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mouse_simulator_tests.rs"]
+mod simulator_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1224,6 +1323,7 @@ mod tests {
         assert_eq!(snap.motion_sync, Some(true));
         assert_eq!(snap.angle_snapping, Some(false));
         assert_eq!(snap.ripple_control, Some(true));
+        assert_eq!(snap.sleep_timeout_s, Some(60));
 
         dev.set_polling_rate(PollingRateHz::Hz8000).unwrap();
     }

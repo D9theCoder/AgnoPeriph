@@ -32,16 +32,22 @@ A read is the write command with the top bit set.
 | --- | --- | --- |
 | `00` | `81` / `83` / `85` | Firmware / battery / active profile |
 | `00` | `88` | Debounce |
+| `00` | `87` | Sleep timer `[profile, seconds_hi, seconds_lo]` |
 | `01` | `80` / `81` / `82` | Report rate / DPI stages `[profile, count, {x, y}…]` / active stage |
 | `01` | `84` / `88` / `89` / `8A` | Angle snapping / lift-off / Motion Sync / ripple control |
+| `01` | `94` | Sensor angle `[profile, degrees]`, signed (LunaFury and Hitscan) |
+| `03` | `80` | One button (section 6) |
 
 ## 4. Write Commands
 
 | Page | Cmd | Setting |
 | --- | --- | --- |
 | `00` | `08` | Debounce |
+| `00` | `07` | Sleep timer. `FFFF` = never. The firmware can also report `0` or `FF00` for never |
 | `01` | `00` / `01` / `02` | Report rate / DPI stages / active stage |
 | `01` | `04` / `08` / `09` / `0A` | Angle snapping / lift-off / Motion Sync / ripple control |
+| `01` | `14` | Sensor angle, -30 to 30 degrees |
+| `03` | `00` | One button (section 6) |
 
 Short frame: `02` report rate, `05` debounce, `06` lift-off, `07` angle snapping, `11` Motion Sync.
 
@@ -54,3 +60,26 @@ The validator blocks every other write. Limits on purpose:
 
 - `OpenMouse-Project/mouse-protocol` (commit `f9aa90b`): `src/lamzu/index.ts`, `src/lamzu/lunafury.ts`, `src/wlmouse`, `src/hitscan`, `src/pwnage`, `src/rawm`, `src/gwolves/index.ts`, `src/glorious-core2/index.ts`.
 - `qu1ncky/BatteryTray`: battery command of the Aurora generation.
+
+## 6. Buttons
+
+The LunaFury and Hitscan mice, and the WLmouse Beast X V2, use these records. The other brands have no documented record, so the driver offers no buttons for them.
+
+- Read `03 80`: `[profile, button, 0, FF, 0A]`. The reply is `[profile, button, 0, function, size, data…]`.
+- Write `03 00`: `[profile, button, 0, function, size, data…]`.
+
+Button numbers: `1` left, `2` right, `3` wheel click, `4` back, `5` forward, `14` DPI button. The left button is not offered on LunaFury and Hitscan, because their own software protects it.
+
+| Function | Data |
+| --- | --- |
+| `00` | None: disabled |
+| `01` | `01` left, `02` right, `03` middle, `04` back, `05` forward, `10` wheel up, `11` wheel down |
+| `04` | `[modifiers, key]`, a USB keyboard key |
+| `05` | `[usage_hi, usage_lo]`, a USB consumer key such as `00 E9` (volume up) |
+| `07` | `01` DPI up, `02` DPI down, `06` DPI cycle |
+
+Example, back button to volume up on profile 1 (target `02`): `00 00 02 07 03 00 01 04 00 05 02 00 E9`.
+
+A longer record is a macro. The driver shows it as "other" and does not change it.
+
+Evidence, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/lamzu/index.ts`, `src/lamzu/lunafury.ts`, `src/hitscan/xvi.ts`, `src/hitscan/xvi-inputs.ts`, `src/pwnage/index.ts` (sleep timer), `src/wlmouse/beast-x-v2.ts`.

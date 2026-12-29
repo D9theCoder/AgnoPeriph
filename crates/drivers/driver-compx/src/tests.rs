@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use agnoperiph_transport::conformance::{call_every_setter, check_pointer_round_trip};
+use agnoperiph_transport::conformance::{
+    call_every_setter, check_button_round_trip, check_pointer_round_trip,
+};
 use agnoperiph_transport::{
     HidDeviceDescriptor, MemoryPacketSink, ReportKind, VirtualFirmware, VirtualHidDevice,
     VirtualReply,
@@ -43,6 +45,11 @@ impl CompxFirmware {
         firmware.seed(flash::MOTION_SYNC, &seal_field(&[0]));
         firmware.seed(flash::ANGLE_SNAPPING, &seal_field(&[0]));
         firmware.seed(flash::RIPPLE_CONTROL, &seal_field(&[0]));
+        firmware.seed(flash::SLEEP, &seal_field(&[6]));
+        firmware.seed(flash::PERFORMANCE_TIME, &seal_field(&[6]));
+        firmware.seed(flash::ANGLE_TUNING, &seal_field(&[0]));
+        firmware.seed(flash::ANGLE_TUNING_ENABLED, &seal_field(&[0]));
+        firmware.seed(0x60, &FACTORY_BUTTONS);
         for (ix, dpi) in (0u8..).zip([400, 800, 1600]) {
             let stage = DpiStage::new(ix, agnoperiph_core::DpiValue::new(dpi).unwrap());
             let record = encode_dpi_stage(model.encoding, &stage).unwrap();
@@ -118,6 +125,13 @@ impl VirtualFirmware for CompxFirmware {
     }
 }
 
+/// Slots 0 to 7 of a new mouse, written out by hand from the protocol document.
+#[rustfmt::skip]
+const FACTORY_BUTTONS: [u8; 32] = [
+    0x01, 0x01, 0x00, 0x53, 0x01, 0x02, 0x00, 0x52, 0x01, 0x04, 0x00, 0x50, 0x01, 0x08, 0x00, 0x4C,
+    0x01, 0x10, 0x00, 0x44, 0x02, 0x01, 0x00, 0x52, 0x01, 0x08, 0x00, 0x4C, 0x01, 0x10, 0x00, 0x44,
+];
+
 type Virtual = VirtualHidDevice<CompxFirmware>;
 
 /// Every catalogue entry with each identity it can meet.
@@ -184,7 +198,67 @@ fn every_catalogued_mouse_keeps_what_the_driver_writes() {
         assert_eq!(device.info().vendor, model.vendor);
         assert_eq!(device.read_battery().unwrap().percentage, Some(76));
         check_pointer_round_trip(&mut device);
+        if model.buttons.is_empty() {
+            assert!(device.as_buttons_mut().is_none());
+        } else {
+            check_button_round_trip(&mut device);
+        }
     }
+}
+
+#[test]
+fn a_macro_button_is_shown_but_never_overwritten() {
+    let (entry, model, identity) = scyrox_v8s();
+    let mut mouse = virtual_mouse(entry, &model, identity);
+    let shortcut = [0x05, 0x00, 0x00, 0x50];
+    mouse.firmware_mut().seed(0x74, &shortcut);
+    let mut device = CompxDevice::open(mouse, false, None).unwrap();
+    let buttons = device.read_buttons().unwrap();
+    assert_eq!(buttons.action(ButtonId::Dpi), Some(ButtonAction::Other));
+    assert!(
+        device
+            .set_button(ButtonId::Dpi, ButtonAction::DpiUp)
+            .is_err()
+    );
+    device
+        .set_button(ButtonId::Back, ButtonAction::DpiUp)
+        .unwrap();
+    let flash = &device.transport().inner().firmware().flash;
+    let record: Vec<u8> = (0x74..0x78).map(|at| flash[&at]).collect();
+    assert_eq!(record, shortcut);
+}
+
+#[test]
+fn a_button_write_changes_four_bytes_only() {
+    let (entry, model, identity) = pulsar_nordic();
+    let mut device =
+        CompxDevice::open(virtual_mouse(entry, &model, identity), false, None).unwrap();
+    let before = device.transport().inner().firmware().flash.clone();
+    device
+        .set_button(ButtonId::Forward, ButtonAction::DpiDown)
+        .unwrap();
+    let after = &device.transport().inner().firmware().flash;
+    let changed: Vec<_> = after
+        .iter()
+        .filter(|(at, byte)| before.get(at) != Some(byte))
+        .map(|(at, byte)| (*at, *byte))
+        .collect();
+    assert_eq!(changed, [(0x70, 0x02), (0x71, 0x03), (0x73, 0x50)]);
+}
+
+#[test]
+fn sleep_and_angle_reach_every_documented_byte() {
+    let (entry, model, identity) = scyrox_v8s();
+    let mut device =
+        CompxDevice::open(virtual_mouse(entry, &model, identity), false, None).unwrap();
+    device.set_sleep_timeout(300).unwrap();
+    device.set_angle_tuning(-5).unwrap();
+    let flash = &device.transport().inner().firmware().flash;
+    let field = |at: u16| [flash[&at], flash[&(at + 1)]];
+    assert_eq!(field(173), [30, 0x37]);
+    assert_eq!(field(183), [30, 0x37]);
+    assert_eq!(field(189), [0xFB, 0x5A]);
+    assert_eq!(field(191), [1, 0x54]);
 }
 
 #[test]

@@ -19,9 +19,9 @@ use agnoperiph_core::{
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink, ReadMatch};
 
 use crate::protocol::{
-    DPI_MAX, DPI_MIN, DPI_STEP, DpiTable, HYPERX_VID, HyperxProduct, MAX_STAGES, PRODUCTS,
-    REPORT_LEN, SensorSettings, cmd, decode_firmware, encode_command, lookup_product, match_ack,
-    match_reply, supported_rates, validator,
+    DPI_MAX, DPI_MIN, DPI_STEP, DpiTable, HYPERX_VID, HyperxProduct, MAX_ANGLE_DEG, MAX_STAGES,
+    PRODUCTS, REPORT_LEN, SensorSettings, cmd, decode_firmware, encode_command, lookup_product,
+    match_ack, match_reply, supported_rates, validator,
 };
 
 pub const DRIVER_ID: &str = "hyperx-universal";
@@ -191,9 +191,11 @@ impl<T: HidTransport> HyperxDevice<T> {
         SensorSettings::decode(&self.read(cmd::READ_SENSOR, &[0])?)
     }
 
-    fn write_sensor(&mut self, field: usize, value: u8) -> CoreResult<()> {
+    fn write_sensor(&mut self, changes: &[(usize, u8)]) -> CoreResult<()> {
         let mut sensor = self.read_sensor()?;
-        sensor.0[field] = value;
+        for &(field, value) in changes {
+            sensor.0[field] = value;
+        }
         self.write(cmd::WRITE_SENSOR, &sensor.encode())?;
         self.confirm("sensor settings", |this| Ok(this.read_sensor()? == sensor))
     }
@@ -274,6 +276,7 @@ impl<T: HidTransport> PointerDevice for HyperxDevice<T> {
             .with_polling_rates(supported_rates())
             .with_lods(vec![LiftOffDistance::Low, LiftOffDistance::High])
             .with_angle_snapping(true)
+            .with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG)
             .with_motion_sync(self.product.has_motion_sync)
     }
 
@@ -281,7 +284,9 @@ impl<T: HidTransport> PointerDevice for HyperxDevice<T> {
         let table = self.read_table()?;
         let (stages, active) = table.stages()?;
         let mut state = PointerSnapshot::new(active, stages, table.rate);
-        if let Ok(SensorSettings(sensor)) = self.read_sensor() {
+        if let Ok(settings) = self.read_sensor() {
+            let SensorSettings(sensor) = settings;
+            state = state.with_angle_tuning_deg(settings.angle_deg());
             state = state.with_angle_snapping(sensor[SensorSettings::ANGLE_SNAPPING] != 0);
             match sensor[SensorSettings::LIFT_OFF] {
                 0 => state = state.with_lod(LiftOffDistance::Low),
@@ -327,17 +332,25 @@ impl<T: HidTransport> PointerDevice for HyperxDevice<T> {
     fn set_lod(&mut self, lod: LiftOffDistance) -> CoreResult<()> {
         self.pointer_capabilities().validate_lod(lod)?;
         let code = if lod == LiftOffDistance::High { 2 } else { 0 };
-        self.write_sensor(SensorSettings::LIFT_OFF, code)
+        self.write_sensor(&[(SensorSettings::LIFT_OFF, code)])
     }
 
     fn set_angle_snapping(&mut self, enabled: bool) -> CoreResult<()> {
-        self.write_sensor(SensorSettings::ANGLE_SNAPPING, u8::from(enabled))
+        self.write_sensor(&[(SensorSettings::ANGLE_SNAPPING, u8::from(enabled))])
+    }
+
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        self.pointer_capabilities().validate_angle_tuning(degrees)?;
+        self.write_sensor(&[
+            (SensorSettings::ANGLE, degrees.cast_unsigned()),
+            (SensorSettings::HAS_ANGLE, u8::from(degrees != 0)),
+        ])
     }
 
     fn set_motion_sync(&mut self, enabled: bool) -> CoreResult<()> {
         if !self.product.has_motion_sync {
             return Err(CoreError::UnsupportedCapability("motion_sync"));
         }
-        self.write_sensor(SensorSettings::MOTION_SYNC, u8::from(enabled))
+        self.write_sensor(&[(SensorSettings::MOTION_SYNC, u8::from(enabled))])
     }
 }

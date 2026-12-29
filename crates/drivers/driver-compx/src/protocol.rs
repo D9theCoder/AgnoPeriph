@@ -46,10 +46,29 @@ pub mod flash {
     pub const DPI_STAGES: u16 = 12;
     pub const DEBOUNCE_MS: u16 = 169;
     pub const MOTION_SYNC: u16 = 171;
+    pub const SLEEP: u16 = 173;
     pub const ANGLE_SNAPPING: u16 = 175;
     pub const RIPPLE_CONTROL: u16 = 177;
+    /// A second timer. Some brands keep it equal to [`SLEEP`]; Pulsar's Nordic mice use only it.
+    pub const PERFORMANCE_TIME: u16 = 183;
+    pub const ANGLE_TUNING: u16 = 189;
+    /// The firmware ignores [`ANGLE_TUNING`] until this byte is 1.
+    pub const ANGLE_TUNING_ENABLED: u16 = 191;
     /// PAW3955 mice keep six-byte stage records here instead of at [`DPI_STAGES`].
     pub const DPI_STAGES_3955: u16 = 6912;
+}
+
+/// Both sleep timers count in steps of ten seconds.
+pub const SLEEP_UNIT_S: u16 = 10;
+pub const MAX_ANGLE_DEG: i8 = 30;
+
+/// Sleep timers of the Lamzu Atlantis family, in [`SLEEP_UNIT_S`] steps.
+pub const SLEEP_UNITS_LAMZU: &[u8] = &[1, 3, 6, 30, 60, 180];
+/// Sleep timers of the Pulsar and Teevolution family, in [`SLEEP_UNIT_S`] steps.
+pub const SLEEP_UNITS_PULSAR: &[u8] = &[1, 3, 6, 12, 30, 60, 180];
+
+pub fn sleep_options_s(units: &[u8]) -> Vec<u16> {
+    units.iter().map(|&n| u16::from(n) * SLEEP_UNIT_S).collect()
 }
 
 fn sum(bytes: &[u8]) -> u8 {

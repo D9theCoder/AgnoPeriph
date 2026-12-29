@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs,
-    DeviceId, DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs, DeviceId,
+    DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
     PointerCapabilities, PointerDevice, PointerSnapshot, PollingRateHz, ProfileCapabilities,
     ProfileInfo, ProfileManager, ProfileMode, ProfileSlot, ProfileSnapshot, VendorKind,
 };
+use agnoperiph_driver_compx::buttons::{self, KeyTable, RECORD_LEN, SIX_BUTTONS};
+use agnoperiph_driver_compx::protocol::{SLEEP_UNIT_S, SLEEP_UNITS_PULSAR, sleep_options_s};
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink, ReadMatch};
 
 use crate::protocol::{
@@ -118,7 +121,8 @@ impl<T: HidTransport> PulsarDevice<T> {
             capabilities: Capabilities::empty()
                 .with_pointer(true)
                 .with_battery(true)
-                .with_profiles(true),
+                .with_profiles(true)
+                .with_buttons(true),
             pointer_caps: build_pointer_caps(1000),
             profile_caps: ProfileCapabilities::new(flash::PROFILE_COUNT, false, false),
         };
@@ -316,6 +320,7 @@ fn build_pointer_caps(max_polling_hz: u16) -> PointerCapabilities {
     .with_motion_sync(true)
     .with_angle_snapping(true)
     .with_ripple_control(true)
+    .with_sleep_options_s(sleep_options_s(SLEEP_UNITS_PULSAR))
 }
 
 impl<T: HidTransport> Peripheral for PulsarDevice<T> {
@@ -356,6 +361,14 @@ impl<T: HidTransport> Peripheral for PulsarDevice<T> {
     }
 
     fn as_profiles_mut(&mut self) -> Option<&mut dyn ProfileManager> {
+        Some(self)
+    }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        Some(self)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
         Some(self)
     }
 }
@@ -407,6 +420,9 @@ impl<T: HidTransport> PointerDevice for PulsarDevice<T> {
             }
             if let Ok(rc) = this.read_flash_u8(flash::RIPPLE_CONTROL) {
                 snap = snap.with_ripple_control(rc != 0);
+            }
+            if let Ok(units) = this.read_flash_u8(flash::SLEEP) {
+                snap = snap.with_sleep_timeout_s(u16::from(units) * SLEEP_UNIT_S);
             }
             Ok(snap)
         })
@@ -469,6 +485,46 @@ impl<T: HidTransport> PointerDevice for PulsarDevice<T> {
             this.write_flash_u8(flash::RIPPLE_CONTROL, u8::from(enabled))
         })
     }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let units = u8::try_from(seconds / SLEEP_UNIT_S).unwrap_or(u8::MAX);
+        self.with_device_control(|this| {
+            // The vendor tool keeps both timers equal.
+            this.write_flash_u8(flash::SLEEP, units)?;
+            this.write_flash_u8(flash::PERFORMANCE_TIME, units)
+        })
+    }
+}
+
+impl<T: HidTransport> KeyTable for PulsarDevice<T> {
+    fn read_record(&mut self, address: u16) -> CoreResult<Vec<u8>> {
+        self.read_flash_raw(address, RECORD_LEN)
+    }
+
+    fn write_record(&mut self, address: u16, record: &[u8; RECORD_LEN]) -> CoreResult<()> {
+        self.write_flash_raw(address, record)
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.transport.is_dry_run()
+    }
+}
+
+impl<T: HidTransport> ButtonController for PulsarDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        ButtonCapabilities::new(SIX_BUTTONS.to_vec(), ButtonAction::BASIC.to_vec())
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let capabilities = self.button_capabilities();
+        self.with_device_control(|this| buttons::read_buttons(this, &capabilities))
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let capabilities = self.button_capabilities();
+        self.with_device_control(|this| buttons::set_button(this, &capabilities, button, action))
+    }
 }
 
 impl<T: HidTransport> ProfileManager for PulsarDevice<T> {
@@ -496,6 +552,9 @@ impl<T: HidTransport> ProfileManager for PulsarDevice<T> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod simulator_tests;
 
 #[cfg(test)]
 mod tests {
@@ -617,6 +676,12 @@ mod tests {
             2,
             &seal_field(&[1]),
         ));
+        mock.push_input_response(reply(
+            Command::ReadFlash,
+            flash::SLEEP,
+            2,
+            &seal_field(&[6]),
+        ));
         // DeviceOnline(false)
         mock.push_input_response(reply(Command::DeviceOnline, 0, 5, &[0, 0, 0, 0, 0]));
         // Active profile = 1
@@ -638,6 +703,7 @@ mod tests {
         assert_eq!(snap.debounce_ms, Some(DebounceMs::new(2)));
         assert_eq!(snap.motion_sync, Some(true));
         assert_eq!(snap.ripple_control, Some(true));
+        assert_eq!(snap.sleep_timeout_s, Some(60));
 
         let prof = dev.read_profile_state().unwrap();
         assert_eq!(prof.active_slot, ProfileSlot::new(1));

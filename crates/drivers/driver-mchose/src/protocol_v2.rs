@@ -33,6 +33,7 @@ pub const SLEEP_MAX_MINUTES: u8 = 0xFF;
 /// Bytes of the `0x67` reply that carry named fields; the rest is preserved verbatim.
 pub const CONFIG_MIN_LEN: usize = 20;
 pub const ANGLE_TUNING_OFFSET: usize = 49;
+pub const BUTTON_TABLE_OFFSET: usize = 20;
 pub const BATTERY_MIN_LEN: usize = 11;
 
 pub mod command {
@@ -41,6 +42,8 @@ pub mod command {
     pub const BATTERY: u8 = 0x06;
     pub const SET_SLEEP: u8 = 0x0A;
     pub const SET_PERFORMANCE: u8 = 0x42;
+    /// Assigns one button. It does not touch the rest of the config blob.
+    pub const SET_BUTTON: u8 = 0x52;
     pub const WRITE_CONFIG: u8 = 0x57;
     pub const SET_PROFILE: u8 = 0x58;
     pub const CONFIG: u8 = 0x67;
@@ -92,7 +95,10 @@ pub const fn channel_for(cmd: u8) -> Option<Channel> {
         | command::SET_SLEEP
         | command::SET_PERFORMANCE
         | command::SET_PROFILE => Some(Channel::Short),
-        command::CONFIG | command::WRITE_CONFIG | command::READ_PROFILE_NAME => Some(Channel::Long),
+        command::CONFIG
+        | command::WRITE_CONFIG
+        | command::READ_PROFILE_NAME
+        | command::SET_BUTTON => Some(Channel::Long),
         _ => None,
     }
 }
@@ -104,6 +110,7 @@ pub const fn is_mutating(cmd: u8) -> bool {
             | command::SET_PROFILE
             | command::SET_PERFORMANCE
             | command::SET_SLEEP
+            | command::SET_BUTTON
     )
 }
 
@@ -316,6 +323,12 @@ impl Config {
         self.raw[19]
     }
 
+    /// `[index << 4 | type, value_hi, value_mid, value_lo]` of button `slot`.
+    pub fn button_record(&self, slot: usize) -> Option<&[u8]> {
+        let start = BUTTON_TABLE_OFFSET + slot * 4;
+        self.raw.get(start..start + 4)
+    }
+
     pub fn angle_tuning(&self) -> Option<i8> {
         self.raw
             .get(ANGLE_TUNING_OFFSET)
@@ -394,6 +407,7 @@ pub struct PerformanceChanges {
     pub ripple_control: Option<bool>,
     pub angle_snapping: Option<bool>,
     pub motion_sync: Option<bool>,
+    pub angle_tuning: Option<i8>,
 }
 
 const fn toggle(value: Option<bool>) -> u8 {
@@ -406,8 +420,8 @@ const fn toggle(value: Option<bool>) -> u8 {
 
 /// `[0x42, lod, ripple, linear, motion_sync, 0, 0, mode, rot_en, rot_val]`.
 ///
-/// Lift-off must always be supplied because index `0` is a real level; mode and angle
-/// tuning are sent as `0` ("leave unchanged").
+/// Lift-off must always be supplied because index `0` is a real level; mode is sent as `0`
+/// ("leave unchanged"), and so is `rot_en` when the angle does not change.
 pub fn encode_performance(lod_index: u8, changes: PerformanceChanges) -> CoreResult<Vec<u8>> {
     if lod_index > SENSOR_LOD_MASK {
         return Err(CoreError::OutOfRange {
@@ -425,8 +439,8 @@ pub fn encode_performance(lod_index: u8, changes: PerformanceChanges) -> CoreRes
         0,
         0,
         0,
-        0,
-        0,
+        u8::from(changes.angle_tuning.is_some()),
+        changes.angle_tuning.unwrap_or(0).to_le_bytes()[0],
     ])
 }
 
@@ -787,7 +801,7 @@ mod tests {
                 .validate_outgoing(ReportKind::Feature, &ok[..64])
                 .is_err()
         );
-        assert!(encode_command(&[0x52]).is_err());
+        assert!(encode_command(&[0x53]).is_err());
     }
 
     #[test]

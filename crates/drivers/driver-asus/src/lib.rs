@@ -19,11 +19,12 @@ use agnoperiph_core::{
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink, ReadMatch};
 
 use crate::protocol::{
-    ACTIVE_STAGE_FIELD, ASUS_VID, AsusModel, DEBOUNCE_RANGE_MS, Field, MODELS, PACKET_LEN,
-    READ_BATTERY, READ_DPI_COLORS, READ_DPI_XY, READ_LIFT_OFF, READ_PROFILE, READ_SETTINGS,
-    REFUSED, SAVE, SET_LIFT_OFF, SET_SETTING, USAGE_ID, USAGE_PAGE, decode_debounce,
-    decode_firmware, decode_polling_rate, encode_debounce, encode_polling_rate, encode_request,
-    lookup_model, supported_rates, validator,
+    ACTIVE_STAGE_FIELD, ANGLE_TUNING_FIELD, ASUS_VID, AsusModel, DEBOUNCE_RANGE_MS, Field,
+    MAX_ANGLE_DEG, MODELS, PACKET_LEN, READ_BATTERY, READ_DPI_COLORS, READ_DPI_XY, READ_LIFT_OFF,
+    READ_PROFILE, READ_SETTINGS, REFUSED, SAVE, SET_LIFT_OFF, SET_POWER, SET_SETTING, USAGE_ID,
+    USAGE_PAGE, decode_debounce, decode_firmware, decode_polling_rate, decode_sleep,
+    encode_debounce, encode_polling_rate, encode_request, encode_sleep, lookup_model,
+    sleep_options_s, supported_rates, validator,
 };
 
 pub const DRIVER_ID: &str = "asus-rog";
@@ -303,6 +304,11 @@ impl<T: HidTransport> PointerDevice for AsusDevice<T> {
         if model.has_lift_off {
             caps = caps.with_lods(vec![LiftOffDistance::Low, LiftOffDistance::High]);
         }
+        if model.has_sleep_and_angle {
+            caps = caps
+                .with_sleep_options_s(sleep_options_s())
+                .with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG);
+        }
         caps
     }
 
@@ -324,6 +330,18 @@ impl<T: HidTransport> PointerDevice for AsusDevice<T> {
                 Ok(0) => state = state.with_lod(LiftOffDistance::Low),
                 Ok(1) => state = state.with_lod(LiftOffDistance::High),
                 _ => {}
+            }
+        }
+        if model.has_sleep_and_angle {
+            let at = model.reply_offset(Field::AngleTuning);
+            let degrees = i16::from_le_bytes([settings[at], settings[at + 1]]);
+            if let Ok(degrees) = i8::try_from(degrees) {
+                state = state.with_angle_tuning_deg(degrees);
+            }
+            if let Ok(power) = self.read(&READ_BATTERY)
+                && let Some(seconds) = decode_sleep(power[5])
+            {
+                state = state.with_sleep_timeout_s(seconds);
             }
         }
         Ok(state)
@@ -386,6 +404,38 @@ impl<T: HidTransport> PointerDevice for AsusDevice<T> {
     fn set_angle_snapping(&mut self, enabled: bool) -> CoreResult<()> {
         let field = self.model.write_field(Field::AngleSnapping);
         self.write_field(field, &[u8::from(enabled)])?;
+        self.save()
+    }
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_capabilities()
+            .validate_sleep_timeout(seconds)?;
+        let code = encode_sleep(seconds)?;
+        // One command carries the whole power page, so the other values go back unchanged.
+        let power = self.read(&READ_BATTERY)?;
+        let (warning, battery_type, charge_effect) = (power[6], power[10], power[11]);
+        if warning > 100 || battery_type > 1 || charge_effect > 1 {
+            return Err(CoreError::Protocol(
+                "the ASUS mouse reports unknown power settings".to_owned(),
+            ));
+        }
+        let request = [
+            SET_POWER[0],
+            SET_POWER[1],
+            0,
+            0,
+            code,
+            0,
+            warning,
+            battery_type,
+            charge_effect,
+        ];
+        self.exchange(&request, 2, false)?;
+        self.save()
+    }
+
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        self.pointer_capabilities().validate_angle_tuning(degrees)?;
+        self.write_field(ANGLE_TUNING_FIELD, &i16::from(degrees).to_le_bytes())?;
         self.save()
     }
 }

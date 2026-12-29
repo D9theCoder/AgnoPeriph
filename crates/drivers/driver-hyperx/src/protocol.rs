@@ -217,12 +217,16 @@ impl DpiTable {
     }
 }
 
+pub const MAX_ANGLE_DEG: i8 = 30;
+
 /// `[angle_snapping, angle, has_angle, lift_off, motion_sync]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SensorSettings(pub [u8; 5]);
 
 impl SensorSettings {
     pub const ANGLE_SNAPPING: usize = 0;
+    pub const ANGLE: usize = 1;
+    pub const HAS_ANGLE: usize = 2;
     pub const LIFT_OFF: usize = 3;
     pub const MOTION_SYNC: usize = 4;
 
@@ -232,6 +236,15 @@ impl SensorSettings {
             .copied()
             .map(Self)
             .ok_or_else(|| CoreError::Protocol("invalid HyperX sensor settings".to_owned()))
+    }
+
+    /// The angle in effect: the stored value counts only while it is switched on.
+    pub fn angle_deg(self) -> i8 {
+        if self.0[Self::HAS_ANGLE] == 0 {
+            0
+        } else {
+            self.0[Self::ANGLE].cast_signed()
+        }
     }
 
     pub fn encode(self) -> Vec<u8> {

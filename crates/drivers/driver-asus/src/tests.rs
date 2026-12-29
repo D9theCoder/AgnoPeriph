@@ -13,6 +13,9 @@ struct AsusFirmware {
     fields: [u8; 3],
     active: u8,
     lift_off: u8,
+    angle: [u8; 2],
+    /// Sleep code, battery warning, battery type and charge effect.
+    power: [u8; 4],
     refusals: usize,
     unsaved_writes: usize,
 }
@@ -31,6 +34,8 @@ impl AsusFirmware {
             fields: [3, 2, 0],
             active: 2,
             lift_off: 0,
+            angle: [0; 2],
+            power: [2, 20, 1, 1],
             refusals: 0,
             unsaved_writes: 0,
         }
@@ -61,6 +66,10 @@ impl VirtualFirmware for AsusFirmware {
                 for (ix, value) in self.fields.iter().enumerate() {
                     reply[4 + self.stages.len() * 2 + ix * 2] = *value;
                 }
+                if self.model.has_sleep_and_angle {
+                    let at = 4 + self.stages.len() * 2 + 6;
+                    reply[at..at + 2].copy_from_slice(&self.angle);
+                }
             }
             (0x12, 0x04, 0x02) => {
                 for (axis, out) in self.stages.iter().flatten().zip(reply[4..].chunks_mut(2)) {
@@ -73,7 +82,10 @@ impl VirtualFirmware for AsusFirmware {
                 }
             }
             (0x12, 0x06, _) => reply[7] = self.lift_off,
-            (0x12, 0x07, _) => (reply[4], reply[9]) = (81, 1),
+            (0x12, 0x07, _) => {
+                (reply[4], reply[9]) = (81, 1);
+                [reply[5], reply[6], reply[10], reply[11]] = self.power;
+            }
             (0x50, 0x03, _) => self.unsaved_writes = 0,
             (0x51, 0x35, 0xFF) => {
                 self.unsaved_writes += 1;
@@ -84,12 +96,20 @@ impl VirtualFirmware for AsusFirmware {
                 let ix = usize::from(field);
                 if field == 9 {
                     self.active = request[4];
+                } else if field == 0x0B {
+                    assert!(self.model.has_sleep_and_angle);
+                    self.angle.copy_from_slice(&request[4..6]);
                 } else if ix < self.stages.len() {
                     self.stages[ix] = [u16::from_le_bytes([request[4], request[5]]); 2];
                     self.colors[ix].copy_from_slice(&request[6..9]);
                 } else {
                     self.fields[ix - self.stages.len()] = request[4];
                 }
+            }
+            (0x51, 0x37, 0) => {
+                assert!(self.model.has_sleep_and_angle);
+                self.unsaved_writes += 1;
+                self.power = [request[4], request[6], request[7], request[8]];
             }
             other => panic!("the driver sent {other:02X?}"),
         }
@@ -116,6 +136,7 @@ fn every_catalogued_mouse_keeps_and_saves_what_the_driver_writes() {
         check_pointer_round_trip(&mut device);
         let firmware = device.transport().inner().firmware();
         assert_eq!(firmware.unsaved_writes, 0, "{} lost a setting", model.name);
+        assert_eq!(firmware.power[1..], [20, 1, 1]);
         if model.has_stage_details {
             let colors: Vec<_> = (0..firmware.model.stages)
                 .map(|n| [n + 1, 20, 30])

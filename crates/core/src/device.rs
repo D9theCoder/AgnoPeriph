@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::battery::BatteryMonitor;
+use crate::buttons::ButtonController;
 use crate::error::CoreResult;
 use crate::hall_effect::HallEffectKeyboard;
 use crate::keyboard::{KeyboardConfigController, KeymapController, MacroController};
@@ -216,6 +217,8 @@ pub struct Capabilities {
     pub keymap: bool,
     pub macros: bool,
     pub keyboard_config: bool,
+    #[serde(default)]
+    pub buttons: bool,
 }
 
 impl Capabilities {
@@ -230,6 +233,7 @@ impl Capabilities {
             keymap: false,
             macros: false,
             keyboard_config: false,
+            buttons: false,
         }
     }
 
@@ -273,6 +277,11 @@ impl Capabilities {
         self
     }
 
+    pub const fn with_buttons(mut self, enabled: bool) -> Self {
+        self.buttons = enabled;
+        self
+    }
+
     pub const fn has_pointer(&self) -> bool {
         self.pointer
     }
@@ -303,6 +312,10 @@ impl Capabilities {
 
     pub const fn has_keyboard_config(&self) -> bool {
         self.keyboard_config
+    }
+
+    pub const fn has_buttons(&self) -> bool {
+        self.buttons
     }
 }
 
@@ -425,6 +438,14 @@ pub trait Peripheral: Send + Sync {
     }
 
     fn as_keyboard_config_mut(&mut self) -> Option<&mut dyn KeyboardConfigController> {
+        None
+    }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        None
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
         None
     }
 }

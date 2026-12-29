@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod battery;
+pub mod buttons;
 pub mod device;
 pub mod error;
 pub mod hall_effect;
@@ -16,6 +17,10 @@ pub mod registry;
 pub mod rgb;
 
 pub use battery::{BatteryMonitor, BatteryStatus, ChargingState};
+pub use buttons::{
+    ButtonAction, ButtonBinding, ButtonCapabilities, ButtonController, ButtonId, ButtonSnapshot,
+    is_key_usage, key_label,
+};
 pub use device::{
     Capabilities, ConnectionKind, DeviceId, DeviceInfo, Peripheral, TransportProfile, VendorKind,
 };

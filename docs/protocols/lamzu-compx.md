@@ -76,9 +76,12 @@ checksum = (0x55u8).wrapping_sub(sum(preceding_bytes))
 | `44 + i*4` | `3 + 1` | DPI Stage `i` LED Color | `[r, g, b]` |
 | `169` | `1 + 1` | Debounce (ms) | `0..=15` |
 | `171` | `1 + 1` | Motion Sync | `0` = off, `1` = on |
+| `173` | `1 + 1` | Sleep timer | Steps of 10 s: `1`, `3`, `6`, `30`, `60`, `180` |
 | `175` | `1 + 1` | Angle Snapping | `0` = off, `1` = on |
 | `177` | `1 + 1` | Ripple Control | `0` = off, `1` = on |
+| `96` | `3 + 1` per button | Button table | Records in `compx-report8.md` section 5, slots 0 to 5 |
 
 ## 5. Evidence Sources
 - `OpenMouse-Project/mouse-protocol` (`src/lamzu/atlantis.ts` & `src/compx/codec.ts`): Hardware-verified on Lamzu Atlantis Mini 4K (`0x3554:0xF50F`, fw `1.24`), `0xF50D` 1K receiver, `0xF510` 4K receiver (`Pulsar4k` rate family), 10-bit DPI axis flags, `[percent, charging, mv_hi, mv_lo]` battery payload.
 - `LeadSun/lamzu-cfg` (`src/atlantis.rs`, `src/atlantis/hid.rs`, `src/device.rs`): Flash address table, `0x08` 17-byte packet framing, `0x55`-sum checksum (`0u8.wrapping_sub(171u8.wrapping_add(sum))`).
+- Sleep timer and buttons, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/drivers/lamzu-atlantis/hid.ts`. Checked against a simulated device only.

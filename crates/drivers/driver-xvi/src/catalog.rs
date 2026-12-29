@@ -1,6 +1,6 @@
 //! Mice and receivers that speak the XVI page/command protocol.
 
-use agnoperiph_core::{ConnectionKind, LiftOffDistance, VendorKind};
+use agnoperiph_core::{ButtonId, ConnectionKind, LiftOffDistance, VendorKind};
 
 use ConnectionKind::{WiredUsb, WirelessDongle24Ghz};
 use LiftOffDistance::{High, Low, Medium};
@@ -200,6 +200,44 @@ products! {
     (0x258A, 0x2035, Glorious, "Glorious Model O2 Pro", WirelessDongle24Ghz, 125, 1000, 26_000, 6, 16, LOD_LOW_HIGH, BatteryOnly, 2);
     (0x258A, 0x201C, Glorious, "Glorious Model D2 Pro", WiredUsb, 125, 1000, 26_000, 6, 16, LOD_LOW_HIGH, BatteryOnly, 2);
     (0x258A, 0x2036, Glorious, "Glorious Model D2 Pro", WirelessDongle24Ghz, 125, 1000, 26_000, 6, 16, LOD_LOW_HIGH, BatteryOnly, 2);
+}
+
+impl XviProduct {
+    /// Sleep timers that the brand's own software offers, in seconds (`0` = never).
+    pub fn sleep_options_s(&self) -> &'static [u16] {
+        match (self.dialect, self.vendor) {
+            (Dialect::Paged, LunaFury) => &[0, 60, 120, 180, 300, 600, 900, 1800],
+            (Dialect::Paged, Vancer) => &[60, 120, 180, 300, 600, 900, 1800],
+            (Dialect::Paged, Hitscan) => &[0, 10, 30, 60, 300, 600],
+            (Dialect::Paged, Pwnage) => &[30, 60, 120, 180, 300, 600],
+            (Dialect::Paged, _) => &[10, 30, 60, 300, 600, 1800],
+            _ => &[],
+        }
+    }
+
+    pub fn has_angle_tuning(&self) -> bool {
+        self.dialect == Dialect::Paged && matches!(self.vendor, LunaFury | Hitscan)
+    }
+
+    /// Buttons with a documented remap record. Both brands protect the left button.
+    pub fn buttons(&self) -> &'static [ButtonId] {
+        match self.vendor {
+            LunaFury => &[
+                ButtonId::Right,
+                ButtonId::Middle,
+                ButtonId::Back,
+                ButtonId::Forward,
+            ],
+            Hitscan => &[
+                ButtonId::Right,
+                ButtonId::Middle,
+                ButtonId::Back,
+                ButtonId::Forward,
+                ButtonId::Dpi,
+            ],
+            _ => &[],
+        }
+    }
 }
 
 pub fn lookup_product(vid: u16, pid: u16) -> Option<XviProduct> {

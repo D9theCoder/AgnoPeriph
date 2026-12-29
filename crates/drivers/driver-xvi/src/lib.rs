@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod buttons;
 pub mod catalog;
 pub mod protocol;
 #[cfg(test)]
@@ -14,17 +15,20 @@ use std::thread;
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId,
-    DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
-    PointerCapabilities, PointerDevice, PointerSnapshot, PollingRateHz, VendorKind,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo,
+    DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral, PointerCapabilities,
+    PointerDevice, PointerSnapshot, PollingRateHz, VendorKind,
 };
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink};
 
+use crate::buttons::PageAccess;
 use crate::catalog::{Dialect, PRODUCTS, XviProduct, lookup_product};
 use crate::protocol::{
-    BUFFER_LEN, HEADER_LEN, Reply, cmd, decode_battery, decode_dpi_stages, decode_firmware,
-    decode_polling_rate, decode_reply, encode_dpi_stages, encode_frame, encode_polling_rate,
-    encode_short_frame, page, short_cmd, supported_rates, validator,
+    BUFFER_LEN, HEADER_LEN, MAX_ANGLE_DEG, Reply, cmd, decode_battery, decode_dpi_stages,
+    decode_firmware, decode_polling_rate, decode_reply, decode_sleep, encode_dpi_stages,
+    encode_frame, encode_polling_rate, encode_short_frame, encode_sleep, page, short_cmd,
+    supported_rates, validator,
 };
 
 pub const DRIVER_ID: &str = "xvi-page-command";
@@ -281,14 +285,21 @@ const fn short_length(command: u8) -> u8 {
 
 fn pointer_capabilities(product: &XviProduct) -> PointerCapabilities {
     let (min_hz, max_hz) = product.polling_hz;
-    PointerCapabilities::new(DPI_MIN, product.dpi_max, DPI_STEP, product.max_stages)
-        .with_xy_independent_dpi(true)
-        .with_polling_rates(supported_rates(min_hz, max_hz))
-        .with_lods(product.lods.iter().map(|(lod, _)| *lod).collect())
-        .with_debounce_range_ms(0, product.max_debounce_ms)
-        .with_motion_sync(true)
-        .with_angle_snapping(true)
-        .with_ripple_control(product.dialect == Dialect::Paged)
+    let capabilities =
+        PointerCapabilities::new(DPI_MIN, product.dpi_max, DPI_STEP, product.max_stages)
+            .with_xy_independent_dpi(true)
+            .with_polling_rates(supported_rates(min_hz, max_hz))
+            .with_lods(product.lods.iter().map(|(lod, _)| *lod).collect())
+            .with_debounce_range_ms(0, product.max_debounce_ms)
+            .with_motion_sync(true)
+            .with_angle_snapping(true)
+            .with_ripple_control(product.dialect == Dialect::Paged)
+            .with_sleep_options_s(product.sleep_options_s().to_vec());
+    if product.has_angle_tuning() {
+        capabilities.with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG)
+    } else {
+        capabilities
+    }
 }
 
 impl<T: HidTransport> Peripheral for XviDevice<T> {
@@ -300,6 +311,7 @@ impl<T: HidTransport> Peripheral for XviDevice<T> {
         Capabilities::empty()
             .with_pointer(self.product.dialect != Dialect::BatteryOnly)
             .with_battery(true)
+            .with_buttons(!self.product.buttons().is_empty())
     }
 
     fn refresh(&mut self) -> CoreResult<()> {
@@ -338,6 +350,50 @@ impl<T: HidTransport> Peripheral for XviDevice<T> {
 
     fn as_battery_mut(&mut self) -> Option<&mut dyn BatteryMonitor> {
         Some(self)
+    }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        self.capabilities()
+            .has_buttons()
+            .then_some(self as &dyn ButtonController)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
+        self.capabilities()
+            .has_buttons()
+            .then_some(self as &mut dyn ButtonController)
+    }
+}
+
+impl<T: HidTransport> PageAccess for XviDevice<T> {
+    fn read(&mut self, length: u8, page: u8, command: u8, args: &[u8]) -> CoreResult<Vec<u8>> {
+        self.read_page(length, page, command, args)
+    }
+
+    fn write(&mut self, length: u8, page: u8, command: u8, args: &[u8]) -> CoreResult<()> {
+        self.write_page(length, page, command, args)
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.transport.is_dry_run()
+    }
+}
+
+impl<T: HidTransport> ButtonController for XviDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        buttons::capabilities(self.product.buttons())
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let capabilities = self.button_capabilities();
+        let profile = self.profile;
+        buttons::read_buttons(self, profile, &capabilities)
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let capabilities = self.button_capabilities();
+        let profile = self.profile;
+        buttons::set_button(self, profile, &capabilities, button, action)
     }
 }
 
@@ -386,6 +442,18 @@ impl<T: HidTransport> PointerDevice for XviDevice<T> {
             if let Ok(data) = self.read_page(2, page::PROFILE, command, &args) {
                 state = state.with_ripple_control(data[1] == 1);
             }
+        }
+        let args = [self.profile];
+        if !self.pointer_caps.sleep_options_s.is_empty()
+            && let Ok(data) = self.read_page(3, page::DEVICE, cmd::SLEEP | cmd::READ, &args)
+            && let Some(seconds) = decode_sleep(&data)
+        {
+            state = state.with_sleep_timeout_s(seconds);
+        }
+        if self.pointer_caps.angle_tuning_range.is_some()
+            && let Ok(data) = self.read_page(2, page::PROFILE, cmd::ANGLE_TUNING | cmd::READ, &args)
+        {
+            state = state.with_angle_tuning_deg(i8::from_le_bytes([data[1]]));
         }
         Ok(state)
     }
@@ -464,5 +532,18 @@ impl<T: HidTransport> PointerDevice for XviDevice<T> {
         }
         let args = [self.profile, u8::from(enabled)];
         self.write_page(2, page::PROFILE, cmd::RIPPLE_CONTROL, &args)
+    }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let args = encode_sleep(self.profile, seconds);
+        self.write_page(3, page::DEVICE, cmd::SLEEP, &args)
+    }
+
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        self.pointer_caps.validate_angle_tuning(degrees)?;
+        let [raw] = degrees.to_le_bytes();
+        let args = [self.profile, raw];
+        self.write_page(2, page::PROFILE, cmd::ANGLE_TUNING, &args)
     }
 }

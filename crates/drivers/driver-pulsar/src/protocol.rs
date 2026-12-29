@@ -68,7 +68,9 @@ pub mod flash {
     pub const DEBOUNCE_MS: u16 = 169;
     pub const MOTION_SYNC: u16 = 171;
     pub const ANGLE_SNAPPING: u16 = 175;
+    pub const SLEEP: u16 = 173;
     pub const RIPPLE_CONTROL: u16 = 177;
+    pub const PERFORMANCE_TIME: u16 = 183;
 
     pub const MIN_DPI: u32 = 10;
     pub const MAX_DPI: u32 = 32_000;

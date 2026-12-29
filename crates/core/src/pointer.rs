@@ -189,6 +189,12 @@ pub struct PointerCapabilities {
     pub supports_motion_sync: bool,
     pub supports_angle_snapping: bool,
     pub supports_ripple_control: bool,
+    /// Sleep timers the device accepts, in seconds. `0` means that it never sleeps.
+    #[serde(default)]
+    pub sleep_options_s: Vec<u16>,
+    /// Sensor rotation limits in whole degrees.
+    #[serde(default)]
+    pub angle_tuning_range: Option<(i8, i8)>,
 }
 
 impl PointerCapabilities {
@@ -206,6 +212,8 @@ impl PointerCapabilities {
             supports_motion_sync: false,
             supports_angle_snapping: false,
             supports_ripple_control: false,
+            sleep_options_s: Vec::new(),
+            angle_tuning_range: None,
         }
     }
 
@@ -241,6 +249,16 @@ impl PointerCapabilities {
 
     pub const fn with_ripple_control(mut self, enabled: bool) -> Self {
         self.supports_ripple_control = enabled;
+        self
+    }
+
+    pub fn with_sleep_options_s(mut self, seconds: Vec<u16>) -> Self {
+        self.sleep_options_s = seconds;
+        self
+    }
+
+    pub const fn with_angle_tuning_range(mut self, min: i8, max: i8) -> Self {
+        self.angle_tuning_range = Some((min, max));
         self
     }
 
@@ -332,6 +350,36 @@ impl PointerCapabilities {
         }
         Ok(())
     }
+
+    /// Validates a sleep timer against the listed options.
+    pub fn validate_sleep_timeout(&self, seconds: u16) -> CoreResult<()> {
+        if self.sleep_options_s.is_empty() {
+            return Err(CoreError::UnsupportedCapability("sleep_timeout"));
+        }
+        if !self.sleep_options_s.contains(&seconds) {
+            return Err(CoreError::OutOfRange {
+                field: "sleep_timeout_s",
+                actual: seconds.to_string(),
+                expected: format!("one of {:?}", self.sleep_options_s),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates a sensor rotation in degrees.
+    pub fn validate_angle_tuning(&self, degrees: i8) -> CoreResult<()> {
+        let Some((min, max)) = self.angle_tuning_range else {
+            return Err(CoreError::UnsupportedCapability("angle_tuning"));
+        };
+        if !(min..=max).contains(&degrees) {
+            return Err(CoreError::OutOfRange {
+                field: "angle_tuning_deg",
+                actual: degrees.to_string(),
+                expected: format!("{min}..={max}"),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Immutable snapshot of a pointer device's current configuration.
@@ -346,6 +394,11 @@ pub struct PointerSnapshot {
     pub motion_sync: Option<bool>,
     pub angle_snapping: Option<bool>,
     pub ripple_control: Option<bool>,
+    /// Idle seconds before the mouse sleeps; `0` means never.
+    #[serde(default)]
+    pub sleep_timeout_s: Option<u16>,
+    #[serde(default)]
+    pub angle_tuning_deg: Option<i8>,
 }
 
 impl PointerSnapshot {
@@ -364,6 +417,8 @@ impl PointerSnapshot {
             motion_sync: None,
             angle_snapping: None,
             ripple_control: None,
+            sleep_timeout_s: None,
+            angle_tuning_deg: None,
         }
     }
 
@@ -389,6 +444,34 @@ impl PointerSnapshot {
 
     pub const fn with_ripple_control(mut self, enabled: bool) -> Self {
         self.ripple_control = Some(enabled);
+        self
+    }
+
+    pub const fn with_sleep_timeout_s(mut self, seconds: u16) -> Self {
+        self.sleep_timeout_s = Some(seconds);
+        self
+    }
+
+    pub const fn with_angle_tuning_deg(mut self, degrees: i8) -> Self {
+        self.angle_tuning_deg = Some(degrees);
+        self
+    }
+
+    /// Clears each optional setting that a device with `caps` has not or would refuse.
+    pub fn limited_to(mut self, caps: &PointerCapabilities) -> Self {
+        self.lod = self.lod.filter(|lod| caps.validate_lod(*lod).is_ok());
+        self.debounce_ms = self
+            .debounce_ms
+            .filter(|ms| caps.validate_debounce(*ms).is_ok());
+        self.motion_sync = self.motion_sync.filter(|_| caps.supports_motion_sync);
+        self.angle_snapping = self.angle_snapping.filter(|_| caps.supports_angle_snapping);
+        self.ripple_control = self.ripple_control.filter(|_| caps.supports_ripple_control);
+        self.sleep_timeout_s = self
+            .sleep_timeout_s
+            .filter(|seconds| caps.validate_sleep_timeout(*seconds).is_ok());
+        self.angle_tuning_deg = self
+            .angle_tuning_deg
+            .filter(|degrees| caps.validate_angle_tuning(*degrees).is_ok());
         self
     }
 }
@@ -438,5 +521,17 @@ pub trait PointerDevice: Send + Sync {
     fn set_ripple_control(&mut self, enabled: bool) -> CoreResult<()> {
         let _ = enabled;
         Err(CoreError::UnsupportedCapability("ripple_control"))
+    }
+
+    /// Configures the idle time before the device sleeps, in seconds (`0` = never).
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        let _ = seconds;
+        Err(CoreError::UnsupportedCapability("sleep_timeout"))
+    }
+
+    /// Rotates the sensor axes by whole degrees.
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        let _ = degrees;
+        Err(CoreError::UnsupportedCapability("angle_tuning"))
     }
 }
