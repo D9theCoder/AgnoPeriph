@@ -25,9 +25,39 @@ pub const READ_LIFT_OFF: [u8; 2] = [0x12, 0x06];
 pub const READ_BATTERY: [u8; 2] = [0x12, 0x07];
 pub const SAVE: [u8; 2] = [0x50, 0x03];
 pub const SET_SETTING: [u8; 2] = [0x51, 0x31];
+pub const SET_POWER: [u8; 2] = [0x51, 0x37];
 pub const SET_LIFT_OFF: [u8; 6] = [0x51, 0x35, 0xFF, 0x00, 0xFF, 0x00];
 
 pub const ACTIVE_STAGE_FIELD: u8 = 0x09;
+/// Unlike the other settings, this write field does not move with the stage count.
+pub const ANGLE_TUNING_FIELD: u8 = 0x0B;
+pub const MAX_ANGLE_DEG: i8 = 20;
+
+/// Sleep timers in the order of their wire codes `0..=4`.
+const SLEEP_SECONDS: [u16; 5] = [60, 120, 180, 300, 600];
+const SLEEP_NEVER: u8 = 0xFF;
+
+pub fn sleep_options_s() -> Vec<u16> {
+    [&[0], &SLEEP_SECONDS[..]].concat()
+}
+
+pub fn encode_sleep(seconds: u16) -> CoreResult<u8> {
+    if seconds == 0 {
+        return Ok(SLEEP_NEVER);
+    }
+    (0u8..)
+        .zip(SLEEP_SECONDS)
+        .find(|(_, known)| *known == seconds)
+        .map(|(code, _)| code)
+        .ok_or(CoreError::UnsupportedCapability("sleep_timeout"))
+}
+
+pub fn decode_sleep(raw: u8) -> Option<u16> {
+    if raw == SLEEP_NEVER {
+        return Some(0);
+    }
+    SLEEP_SECONDS.get(usize::from(raw)).copied()
+}
 
 /// Settings that follow the DPI stages, both as write fields and in the settings reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +65,8 @@ pub enum Field {
     PollingRate = 0,
     Debounce = 1,
     AngleSnapping = 2,
+    /// Only read this way: see [`ANGLE_TUNING_FIELD`].
+    AngleTuning = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +84,8 @@ pub struct AsusModel {
     pub has_debounce: bool,
     pub has_lift_off: bool,
     pub has_battery: bool,
+    /// Sleep timer (`51 37`) and angle tuning, which only the newest firmware has.
+    pub has_sleep_and_angle: bool,
 }
 
 const fn wired(pid: u16, name: &'static str, stages: u8, dpi_max: u32, dpi_step: u32) -> AsusModel {
@@ -67,6 +101,7 @@ const fn wired(pid: u16, name: &'static str, stages: u8, dpi_max: u32, dpi_step:
         has_debounce: true,
         has_lift_off: false,
         has_battery: false,
+        has_sleep_and_angle: false,
     }
 }
 
@@ -85,6 +120,13 @@ const fn wireless_family(
         has_lift_off: true,
         has_battery: true,
         ..wired(pid, name, 4, dpi_max, 50)
+    }
+}
+
+const fn harpe_mini(pid: u16, connection: ConnectionKind) -> AsusModel {
+    AsusModel {
+        has_sleep_and_angle: true,
+        ..wireless_family(pid, HARPE_MINI, connection, 42_000, false)
     }
 }
 
@@ -108,8 +150,8 @@ pub const MODELS: &[AsusModel] = &[
     wireless_family(0x1A94, HARPE, WirelessDongle24Ghz, 36_000, true),
     wireless_family(0x1A70, GLADIUS_III, WiredUsb, 36_000, true),
     wireless_family(0x1A72, GLADIUS_III, WirelessDongle24Ghz, 36_000, true),
-    wireless_family(0x1B63, HARPE_MINI, WiredUsb, 42_000, false),
-    wireless_family(0x1B65, HARPE_MINI, WirelessDongle24Ghz, 42_000, false),
+    harpe_mini(0x1B63, WiredUsb),
+    harpe_mini(0x1B65, WirelessDongle24Ghz),
 ];
 
 pub fn lookup_model(pid: u16) -> Option<AsusModel> {
@@ -161,7 +203,9 @@ fn verify_outgoing(kind: ReportKind, report: &[u8]) -> Result<(), String> {
     }
     match (report[1], report[2], report[3]) {
         // 0x35 without 0xFF starts surface calibration, which needs the user to move the mouse.
-        (0x12, ..) | (0x50, 0x03, 0) | (0x51, 0x31, _) | (0x51, 0x35, 0xFF) => Ok(()),
+        (0x12, ..) | (0x50, 0x03, 0) | (0x51, 0x31, _) | (0x51, 0x35, 0xFF) | (0x51, 0x37, 0) => {
+            Ok(())
+        }
         (group, command, _) => Err(format!(
             "blocked ASUS command 0x{group:02X} 0x{command:02X}"
         )),

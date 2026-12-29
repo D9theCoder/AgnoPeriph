@@ -42,11 +42,13 @@ pub const AXIS_X: u8 = 0;
 pub const VERSION_TARGET_MOUSE: u8 = 0;
 
 pub mod command {
+    pub const READ_BUTTONS: u16 = 0x0001;
     pub const READ_SETTINGS: u16 = 0x0002;
     pub const READ_DPI: u16 = 0x0003;
     pub const READ_LIFT_OFF: u16 = 0x0009;
     pub const READ_DEVICE_INFO: u16 = 0x0900;
     pub const READ_VERSION: u16 = 0x0901;
+    pub const WRITE_BUTTONS: u16 = 0x0101;
     pub const WRITE_SETTINGS: u16 = 0x0102;
     pub const WRITE_DPI: u16 = 0x0103;
     pub const WRITE_SINGLE_DPI: u16 = 0x0104;
@@ -58,7 +60,9 @@ pub mod command {
 pub const fn is_allowed(cmd: u16) -> bool {
     matches!(
         cmd,
-        command::READ_SETTINGS
+        command::READ_BUTTONS
+            | command::WRITE_BUTTONS
+            | command::READ_SETTINGS
             | command::READ_DPI
             | command::READ_LIFT_OFF
             | command::READ_DEVICE_INFO
@@ -73,7 +77,8 @@ pub const fn is_allowed(cmd: u16) -> bool {
 pub const fn is_mutating(cmd: u16) -> bool {
     matches!(
         cmd,
-        command::WRITE_SETTINGS
+        command::WRITE_BUTTONS
+            | command::WRITE_SETTINGS
             | command::WRITE_DPI
             | command::WRITE_SINGLE_DPI
             | command::WRITE_LIFT_OFF
@@ -592,10 +597,10 @@ mod tests {
                 .is_err()
         );
 
-        let buttons = encode_frame(0x0101, &[0, 0, 6]).unwrap();
+        let macro_read = encode_frame(0x090C, &[0, 0, 6]).unwrap();
         assert!(
             validator
-                .validate_outgoing(ReportKind::Output, &buttons)
+                .validate_outgoing(ReportKind::Output, &macro_read)
                 .is_err()
         );
 

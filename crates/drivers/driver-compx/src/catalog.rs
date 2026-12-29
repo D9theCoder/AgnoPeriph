@@ -3,9 +3,10 @@
 //! USB product ids do not identify a CompX mouse: one receiver id serves several brands. The
 //! handshake returns a company id (CID) and a model id (MID), and those select the model here.
 
-use agnoperiph_core::{ConnectionKind, LiftOffDistance, VendorKind};
+use agnoperiph_core::{ButtonId, ConnectionKind, LiftOffDistance, VendorKind};
 
-use crate::protocol::DpiEncoding;
+use crate::buttons::{EIGHT_BUTTONS, SIX_BUTTONS};
+use crate::protocol::{DpiEncoding, SLEEP_UNITS_LAMZU, SLEEP_UNITS_PULSAR, flash};
 
 use ConnectionKind::{WiredUsb, WirelessDongle24Ghz};
 use DpiEncoding::{Flat50, Flat50Doubled, Om76, Sensor3955};
@@ -30,6 +31,19 @@ const LOD_V8S: LodCodes = &[
     (TenthsMm(16), 5),
 ];
 
+/// Where a brand's own software writes the sleep timer. The first address is the one it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SleepTimer {
+    pub addresses: &'static [u16],
+    /// Values its software offers, in steps of ten seconds.
+    pub units: &'static [u8],
+}
+
+const SLEEP_MIRRORED: &[u16] = &[flash::SLEEP, flash::PERFORMANCE_TIME];
+/// G-Wolves only documents the first five slots.
+const FIVE_BUTTONS: &[ButtonId] = SIX_BUTTONS.split_at(5).0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CompxModel {
@@ -43,6 +57,35 @@ pub struct CompxModel {
     pub max_debounce_ms: u8,
     /// Lift-off heights and their flash codes. Empty when the codes are not documented.
     pub lods: LodCodes,
+    /// `None` when the brand's sleep byte is not documented.
+    pub sleep: Option<SleepTimer>,
+    pub has_angle_tuning: bool,
+    /// Buttons whose table slot is documented. Empty when the brand's table is not.
+    pub buttons: &'static [ButtonId],
+    /// Whether a button can tilt the wheel.
+    pub has_tilt_actions: bool,
+}
+
+impl CompxModel {
+    const fn with_sleep(mut self, addresses: &'static [u16], units: &'static [u8]) -> Self {
+        self.sleep = Some(SleepTimer { addresses, units });
+        self
+    }
+
+    const fn with_angle_tuning(mut self) -> Self {
+        self.has_angle_tuning = true;
+        self
+    }
+
+    const fn with_buttons(mut self, buttons: &'static [ButtonId]) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    const fn with_tilt_actions(mut self) -> Self {
+        self.has_tilt_actions = true;
+        self
+    }
 }
 
 const fn model(
@@ -64,6 +107,10 @@ const fn model(
         max_stages,
         max_debounce_ms,
         lods,
+        sleep: None,
+        has_angle_tuning: false,
+        buttons: &[],
+        has_tilt_actions: false,
     }
 }
 
@@ -78,6 +125,8 @@ const REDRAGON_M933_ULT: CompxModel = CompxModel {
         15,
         LOD_LOW_MEDIUM,
     )
+    .with_sleep(&[flash::SLEEP], SLEEP_UNITS_LAMZU)
+    .with_buttons(SIX_BUTTONS)
 };
 const TERRA_PRO: CompxModel = model(
     VendorKind::Teevolution,
@@ -87,7 +136,10 @@ const TERRA_PRO: CompxModel = model(
     4,
     20,
     LOD_THREE,
-);
+)
+.with_sleep(&[flash::SLEEP], SLEEP_UNITS_PULSAR)
+.with_buttons(SIX_BUTTONS)
+.with_tilt_actions();
 const HELIOS: CompxModel = model(
     VendorKind::Fantech,
     "Fantech Helios II Pro",
@@ -96,7 +148,9 @@ const HELIOS: CompxModel = model(
     8,
     15,
     LOD_THREE,
-);
+)
+.with_sleep(SLEEP_MIRRORED, SLEEP_UNITS_PULSAR)
+.with_buttons(SIX_BUTTONS);
 const XTRFY_M64: CompxModel = model(
     VendorKind::CherryXtrfy,
     "Cherry Xtrfy M64 Pro",
@@ -109,11 +163,16 @@ const XTRFY_M64: CompxModel = model(
 
 const fn scyrox_v8(name: &'static str) -> CompxModel {
     model(VendorKind::Scyrox, name, Flat50, 30_000, 5, 30, LOD_THREE)
+        .with_sleep(SLEEP_MIRRORED, SLEEP_UNITS_LAMZU)
+        .with_angle_tuning()
+        .with_buttons(SIX_BUTTONS)
 }
 
 const fn zaopin(name: &'static str, dpi_max: u32, lods: LodCodes) -> CompxModel {
-    model(VendorKind::Zaopin, name, Flat50, dpi_max, 8, 15, lods)
+    model(VendorKind::Zaopin, name, Flat50, dpi_max, 8, 15, lods).with_buttons(SIX_BUTTONS)
 }
+
+const SLEEP_UNITS_GRAVASTAR: &[u8] = &[1, 3, 6, 12, 18, 30, 60, 90];
 
 const fn gravastar(name: &'static str, dpi_max: u32, lods: LodCodes) -> CompxModel {
     model(
@@ -125,14 +184,16 @@ const fn gravastar(name: &'static str, dpi_max: u32, lods: LodCodes) -> CompxMod
         15,
         lods,
     )
+    .with_sleep(&[flash::SLEEP], SLEEP_UNITS_GRAVASTAR)
+    .with_buttons(SIX_BUTTONS)
 }
 
 const fn gwolves(name: &'static str) -> CompxModel {
-    model(VendorKind::GWolves, name, Flat50, 26_000, 8, 15, LOD_THREE)
+    model(VendorKind::GWolves, name, Flat50, 26_000, 8, 15, LOD_THREE).with_buttons(FIVE_BUTTONS)
 }
 
 const fn pulsar(name: &'static str, dpi_max: u32) -> CompxModel {
-    model(VendorKind::Pulsar, name, Flat50, dpi_max, 8, 15, LOD_THREE)
+    model(VendorKind::Pulsar, name, Flat50, dpi_max, 8, 15, LOD_THREE).with_buttons(SIX_BUTTONS)
 }
 
 /// Resolves the identity that the handshake returned on `vid`.
@@ -159,7 +220,16 @@ pub fn model_for_identity(vid: u16, cid: u8, mid: u8) -> Option<CompxModel> {
         return None;
     }
     Some(match (cid, mid) {
-        (0x06, 1..=0x15) => pulsar("Pulsar Wireless Mouse", 26_000),
+        (0x06, 1..=0x15) => {
+            let model = pulsar("Pulsar Wireless Mouse", 26_000)
+                .with_sleep(&[flash::PERFORMANCE_TIME], SLEEP_UNITS_PULSAR);
+            // The X2A and X2 Custom models have two more buttons on the right side.
+            if matches!(mid, 0x08 | 0x09 | 0x12 | 0x13) {
+                model.with_buttons(EIGHT_BUTTONS)
+            } else {
+                model
+            }
+        }
         (0x07, 1) => zaopin("Zaopin Z1 Pro", 26_000, LOD_MEDIUM_HIGH),
         (0x07, 2 | 11) => zaopin("Zaopin Z2", 26_000, LOD_MEDIUM_HIGH),
         (0x07, 3) => zaopin("Zaopin Z2 mini", 26_000, LOD_MEDIUM_HIGH),
@@ -180,7 +250,10 @@ pub fn model_for_identity(vid: u16, cid: u8, mid: u8) -> Option<CompxModel> {
             5,
             30,
             LOD_V8S,
-        ),
+        )
+        .with_sleep(SLEEP_MIRRORED, SLEEP_UNITS_LAMZU)
+        .with_angle_tuning()
+        .with_buttons(SIX_BUTTONS),
         (0x7C, 0x0E) => attack_shark("Attack Shark RS3 Ultra", 52_000),
         (0x7C, 0x13) => attack_shark("Attack Shark V2 Air", 60_000),
         _ => return None,
@@ -197,6 +270,9 @@ const fn attack_shark(name: &'static str, dpi_max: u32) -> CompxModel {
         15,
         &[],
     )
+    .with_sleep(SLEEP_MIRRORED, SLEEP_UNITS_LAMZU)
+    .with_angle_tuning()
+    .with_buttons(SIX_BUTTONS)
 }
 
 /// How an interface tells which mouse it carries.

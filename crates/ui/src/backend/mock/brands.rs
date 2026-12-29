@@ -4,34 +4,43 @@
 //! with that driver's public protocol helpers, so the packet inspector shows genuine frames.
 
 use agnoperiph_core::{
-    BatteryStatus, Brightness, CalibrationStatus, Capabilities, ChargingState, ConnectionKind,
-    CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo, DpiStage, HallEffectCapabilities,
-    HallEffectSnapshot, KeyCode, KeyHallEffectConfig, KeyIndex, KeymapCapabilities, KeymapSnapshot,
-    LiftOffDistance, MacroActionKind, MacroCapabilities, MacroSlot, MacroStep, PointerCapabilities,
-    PointerSnapshot, PollingRateHz, ProfileCapabilities, ProfileInfo, ProfileMode, ProfileSlot,
-    ProfileSnapshot, RapidTriggerConfig, RgbCapabilities, RgbColor, RgbEffect, RgbEffectKind,
-    RgbSnapshot, RgbZoneId, RgbZoneInfo, RgbZoneState, VendorKind,
+    BatteryStatus, Brightness, ButtonBinding, ButtonSnapshot, CalibrationStatus, Capabilities,
+    ChargingState, ConnectionKind, CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo,
+    DpiStage, HallEffectCapabilities, HallEffectSnapshot, KeyCode, KeyHallEffectConfig, KeyIndex,
+    KeymapCapabilities, KeymapSnapshot, LiftOffDistance, MacroActionKind, MacroCapabilities,
+    MacroSlot, MacroStep, PointerCapabilities, PointerSnapshot, PollingRateHz, ProfileCapabilities,
+    ProfileInfo, ProfileMode, ProfileSlot, ProfileSnapshot, RapidTriggerConfig, RgbCapabilities,
+    RgbColor, RgbEffect, RgbEffectKind, RgbSnapshot, RgbZoneId, RgbZoneInfo, RgbZoneState,
+    VendorKind,
 };
 use agnoperiph_driver_pulsar::protocol::{self as pulsar, Command as PulsarCommand};
 use agnoperiph_driver_razer::protocol::{self as razer, RazerLightingFamily};
 use agnoperiph_driver_via::protocol as via;
 use agnoperiph_driver_wooting::protocol as wooting;
+use agnoperiph_driver_xvi::{
+    buttons as xvi_buttons,
+    catalog::{self as xvi_catalog, XviProduct},
+    protocol::{self as xvi, cmd, page},
+};
 use agnoperiph_transport::HidDeviceDescriptor;
 
 pub(super) use agnoperiph_driver_pulsar::protocol::pulsar_validator;
 pub(super) use agnoperiph_driver_razer::protocol::{RazerProductProfile, razer_validator};
 pub(super) use agnoperiph_driver_via::protocol::via_validator;
 pub(super) use agnoperiph_driver_wooting::protocol::{WootingProductProfile, wooting_validator};
+pub(super) use agnoperiph_driver_xvi::protocol::validator as xvi_validator;
 
 use super::{
-    DeviceSnapshot, HallEffectState, KeymapState, MacroState, MockCodec, PointerChange,
-    PointerState, ProfileState, RgbState, SettingChange, dpi, travel,
+    ButtonState, DeviceSnapshot, HallEffectState, KeymapState, MacroState, MockCodec,
+    PointerChange, PointerState, ProfileState, RgbState, SettingChange, dpi, travel,
 };
 
 /// Stable id of the emulated Razer Basilisk V3 (pointer with three RGB zones).
 pub const MOCK_RAZER_ID: &str = "razer:1532:0099:mock-basilisk-v3";
 /// Stable id of the emulated Pulsar X2 CrazyLight (Low / Medium / High lift-off).
 pub const MOCK_PULSAR_ID: &str = "pulsar:3710:0001:mock-x2";
+/// Stable id of the emulated Hitscan Hyperlight (no onboard profiles, buttons that send keys).
+pub const MOCK_HITSCAN_ID: &str = "hitscan:3770:0300:mock-hyperlight";
 /// Stable id of the emulated Keychron Q1 (QMK/VIA keymap, macros and RGB, no Hall Effect).
 pub const MOCK_VIA_ID: &str = "via:3434:0107:mock-q1";
 /// Stable id of the emulated Wooting 60HE (readonly actuation, 6 x 14 matrix).
@@ -49,6 +58,15 @@ const VIA_LAYERS: u8 = 4;
 const VIA_MACRO_SLOTS: u8 = 16;
 const VIA_MACRO_BYTES: u16 = 1024;
 const WOOTING_PROFILE_SLOTS: u8 = 4;
+
+const HITSCAN_PIDS: (u16, u16) = (0x3770, 0x0300);
+/// The only onboard profile of an XVI mouse, counted from one.
+const XVI_PROFILE: u8 = 1;
+
+fn hitscan_product() -> XviProduct {
+    xvi_catalog::lookup_product(HITSCAN_PIDS.0, HITSCAN_PIDS.1)
+        .unwrap_or_else(|| unreachable!("the Hyperlight is in the XVI product catalog"))
+}
 
 fn razer_profile() -> RazerProductProfile {
     razer::lookup_product(RAZER_BASILISK_V3_PID)
@@ -118,6 +136,138 @@ pub(super) fn fixtures() -> Vec<(HidDeviceDescriptor, MockCodec, DeviceSnapshot)
             wooting_snapshot(wooting_profile),
         ),
     ]
+}
+
+pub(super) fn hitscan_fixture() -> (HidDeviceDescriptor, MockCodec, DeviceSnapshot) {
+    let (vid, pid) = HITSCAN_PIDS;
+    (
+        HidDeviceDescriptor::new(vid, pid, 0xFF01, 0x0010, 1, "mock://hitscan/hyperlight"),
+        MockCodec::Hitscan,
+        hitscan_snapshot(&hitscan_product()),
+    )
+}
+
+fn hitscan_snapshot(product: &XviProduct) -> DeviceSnapshot {
+    let info = DeviceInfo::new(
+        DeviceId::new(MOCK_HITSCAN_ID),
+        VendorKind::Hitscan,
+        product.name,
+        product.connection,
+        product.vid,
+        product.pid,
+    )
+    .with_firmware_version("1.0.4");
+    let capabilities = PointerCapabilities::new(50, product.dpi_max, 50, product.max_stages)
+        .with_polling_rates(xvi::supported_rates(
+            product.polling_hz.0,
+            product.polling_hz.1,
+        ))
+        .with_lods(product.lods.iter().map(|(lod, _)| *lod).collect())
+        .with_debounce_range_ms(0, product.max_debounce_ms)
+        .with_motion_sync(true)
+        .with_angle_snapping(true)
+        .with_ripple_control(true)
+        .with_sleep_options_s(product.sleep_options_s().to_vec())
+        .with_angle_tuning_range(-xvi::MAX_ANGLE_DEG, xvi::MAX_ANGLE_DEG);
+    let pointer = PointerSnapshot::new(1, stages(&[400, 800, 1600]), PollingRateHz::Hz1000)
+        .with_lod(LiftOffDistance::Medium)
+        .with_debounce_ms(DebounceMs::new(4))
+        .with_motion_sync(true)
+        .with_angle_snapping(false)
+        .with_ripple_control(false)
+        .with_sleep_timeout_s(60)
+        .with_angle_tuning_deg(0);
+    let bindings = product
+        .buttons()
+        .iter()
+        .map(|&button| ButtonBinding::new(button, button.default_action()))
+        .collect();
+    let mut snapshot = DeviceSnapshot::identified(
+        info,
+        Capabilities::empty()
+            .with_pointer(true)
+            .with_battery(true)
+            .with_buttons(true),
+    );
+    snapshot.is_loading = false;
+    snapshot.pointer = Some(PointerState {
+        capabilities,
+        snapshot: pointer,
+    });
+    snapshot.buttons = Some(ButtonState {
+        capabilities: xvi_buttons::capabilities(product.buttons()),
+        snapshot: ButtonSnapshot::new(bindings),
+    });
+    snapshot.battery = Some(BatteryStatus::new(
+        Some(91),
+        None,
+        ChargingState::Discharging,
+        true,
+    ));
+    snapshot
+}
+
+pub(super) fn hitscan_status_query(
+    battery: Option<BatteryStatus>,
+) -> CoreResult<(Vec<u8>, Vec<u8>)> {
+    let target = hitscan_product().target;
+    let request = xvi::encode_frame(target, 2, page::DEVICE, cmd::BATTERY, &[])?;
+    let percent = battery.and_then(|b| b.percentage).unwrap_or(0);
+    let mut reply = xvi::encode_frame(target, 2, page::DEVICE, cmd::BATTERY, &[0, percent])?;
+    reply[1] = xvi::status::OK;
+    Ok((request.to_vec(), reply.to_vec()))
+}
+
+/// Mirrors the writes of `XviDevice` for a mouse with the paged command set.
+pub(super) fn encode_hitscan(change: &SettingChange) -> CoreResult<Vec<Vec<u8>>> {
+    let product = hitscan_product();
+    let frame = |page: u8, command: u8, args: &[u8]| {
+        let length = u8::try_from(args.len()).unwrap_or(u8::MAX);
+        xvi::encode_frame(product.target, length, page, command, args).map(|f| f.to_vec())
+    };
+    let profile_setting =
+        |command: u8, value: u8| Ok(vec![frame(page::PROFILE, command, &[XVI_PROFILE, value])?]);
+    match change {
+        SettingChange::Pointer(change) => match change {
+            PointerChange::ActiveDpiStage(ix) => profile_setting(cmd::ACTIVE_STAGE, ix + 1),
+            PointerChange::DpiStages { stages, active } => {
+                let table = xvi::encode_dpi_stages(XVI_PROFILE, stages)?;
+                Ok(vec![
+                    frame(page::PROFILE, cmd::DPI_STAGES, &table)?,
+                    frame(page::PROFILE, cmd::ACTIVE_STAGE, &[XVI_PROFILE, active + 1])?,
+                ])
+            }
+            PointerChange::PollingRate(rate) => {
+                profile_setting(cmd::POLLING_RATE, xvi::encode_polling_rate(*rate))
+            }
+            PointerChange::LiftOffDistance(lod) => {
+                let code = product.lods.iter().find(|(known, _)| known == lod);
+                let (_, code) = code.ok_or(CoreError::UnsupportedCapability("lift_off"))?;
+                profile_setting(cmd::LIFT_OFF, *code)
+            }
+            PointerChange::Debounce(ms) => Ok(vec![frame(
+                page::DEVICE,
+                cmd::DEBOUNCE,
+                &[XVI_PROFILE, ms.value()],
+            )?]),
+            PointerChange::MotionSync(on) => profile_setting(cmd::MOTION_SYNC, u8::from(*on)),
+            PointerChange::AngleSnapping(on) => profile_setting(cmd::ANGLE_SNAPPING, u8::from(*on)),
+            PointerChange::RippleControl(on) => profile_setting(cmd::RIPPLE_CONTROL, u8::from(*on)),
+            PointerChange::SleepTimeout(seconds) => Ok(vec![frame(
+                page::DEVICE,
+                cmd::SLEEP,
+                &xvi::encode_sleep(XVI_PROFILE, *seconds),
+            )?]),
+            PointerChange::AngleTuning(degrees) => {
+                profile_setting(cmd::ANGLE_TUNING, degrees.cast_unsigned())
+            }
+        },
+        SettingChange::Button(binding) => {
+            let args = xvi_buttons::encode_assignment(XVI_PROFILE, binding.button, binding.action)?;
+            Ok(vec![frame(page::BUTTONS, cmd::BUTTON, &args)?])
+        }
+        _ => Err(CoreError::UnsupportedCapability("hitscan_setting")),
+    }
 }
 
 fn stages(values: &[u32]) -> Vec<DpiStage> {
@@ -204,6 +354,7 @@ fn razer_snapshot(profile: RazerProductProfile) -> DeviceSnapshot {
             capabilities,
             snapshot: pointer,
         }),
+        buttons: None,
         hall_effect: None,
         rgb: Some(rgb),
         battery: None,
@@ -276,6 +427,7 @@ fn pulsar_snapshot() -> DeviceSnapshot {
             capabilities,
             snapshot: pointer,
         }),
+        buttons: None,
         hall_effect: None,
         rgb: None,
         battery: Some(BatteryStatus::new(
@@ -424,6 +576,7 @@ fn via_snapshot() -> DeviceSnapshot {
             .with_macros(true)
             .with_rgb(true),
         pointer: None,
+        buttons: None,
         hall_effect: None,
         rgb: Some(rgb),
         battery: None,
@@ -489,6 +642,7 @@ fn wooting_snapshot(profile: WootingProductProfile) -> DeviceSnapshot {
             .with_profiles(true)
             .with_rgb(true),
         pointer: None,
+        buttons: None,
         hall_effect: Some(HallEffectState {
             capabilities,
             snapshot: HallEffectSnapshot::new(

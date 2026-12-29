@@ -68,7 +68,8 @@ gpui_kit::assets::icon_assets!(
         MousePointer2,
         ArrowDown,
         ArrowUp,
-        ArrowDownUp
+        ArrowDownUp,
+        Bug
     ]
 );
 

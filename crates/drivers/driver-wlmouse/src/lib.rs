@@ -8,22 +8,32 @@ use std::fmt;
 use std::sync::Arc;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId,
-    DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
-    PointerCapabilities, PointerDevice, PointerSnapshot, PollingRateHz, ProfileCapabilities,
-    ProfileInfo, ProfileManager, ProfileMode, ProfileSlot, ProfileSnapshot, VendorKind,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo,
+    DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral, PointerCapabilities,
+    PointerDevice, PointerSnapshot, PollingRateHz, ProfileCapabilities, ProfileInfo,
+    ProfileManager, ProfileMode, ProfileSlot, ProfileSnapshot, VendorKind,
 };
+use agnoperiph_driver_xvi::buttons::{self, PageAccess};
+use agnoperiph_driver_xvi::protocol::{MAX_ANGLE_DEG, decode_sleep, encode_sleep};
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink};
 
 use crate::protocol::{
-    DPI_MAX, DPI_MIN, DPI_STEP, MAX_DEBOUNCE_MS, MAX_DPI_STAGES, PROFILE_COUNT,
-    WLMOUSE_HID_BUFFER_LEN, WLMOUSE_PRODUCTS, WLMOUSE_REPORT_ID, WLMOUSE_VID,
-    WLmouseProductProfile, WLmouseReply, cmd, decode_battery, decode_dpi_stages, decode_firmware,
-    decode_lod, decode_polling_rate, decode_reply, encode_dpi_stages, encode_lod,
-    encode_polling_rate, encode_request, lookup_product, page, target, wlmouse_validator,
+    LOD_MODE_STANDARD, MAX_DEBOUNCE_MS, MAX_DPI_STAGES, SLEEP_OPTIONS_S, WLMOUSE_HID_BUFFER_LEN,
+    WLMOUSE_PRODUCTS, WLMOUSE_REPORT_ID, WLMOUSE_VID, WLmouseProductProfile, WLmouseReply, cmd,
+    decode_battery, decode_dpi_stages, decode_firmware, decode_lod, decode_polling_rate,
+    decode_reply, encode_dpi_stages, encode_lod, encode_polling_rate, encode_request,
+    lookup_product, page, target, wlmouse_validator,
 };
 
 const MAX_EXCHANGE_ATTEMPTS: usize = 6;
+const BUTTONS: &[ButtonId] = &[
+    ButtonId::Left,
+    ButtonId::Right,
+    ButtonId::Middle,
+    ButtonId::Back,
+    ButtonId::Forward,
+];
 
 /// Declarative `DriverDescriptor` for WLmouse CompX wired & wireless mice.
 pub fn driver_descriptor() -> DriverDescriptor {
@@ -104,7 +114,8 @@ impl<T: HidTransport> WLmouseDevice<T> {
         .filter(|r| r.as_hz() <= profile.max_polling_hz)
         .collect();
 
-        let pointer_caps = PointerCapabilities::new(DPI_MIN, DPI_MAX, DPI_STEP, MAX_DPI_STAGES)
+        let (dpi_min, dpi_max, dpi_step) = profile.dpi_bounds();
+        let pointer_caps = PointerCapabilities::new(dpi_min, dpi_max, dpi_step, MAX_DPI_STAGES)
             .with_xy_independent_dpi(true)
             .with_polling_rates(supported_rates)
             .with_lods(vec![
@@ -115,7 +126,9 @@ impl<T: HidTransport> WLmouseDevice<T> {
             .with_debounce_range_ms(0, MAX_DEBOUNCE_MS)
             .with_motion_sync(true)
             .with_angle_snapping(true)
-            .with_ripple_control(true);
+            .with_ripple_control(true)
+            .with_sleep_options_s(SLEEP_OPTIONS_S.to_vec())
+            .with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG);
 
         let mut info = DeviceInfo::new(
             stable_id,
@@ -136,9 +149,10 @@ impl<T: HidTransport> WLmouseDevice<T> {
             capabilities: Capabilities::empty()
                 .with_pointer(true)
                 .with_battery(true)
-                .with_profiles(true),
+                .with_profiles(true)
+                .with_buttons(profile.is_beast_x_v2()),
             pointer_caps,
-            profile_caps: ProfileCapabilities::new(PROFILE_COUNT, false, false),
+            profile_caps: ProfileCapabilities::new(profile.profile_count(), false, false),
             active_profile_1based: 1,
         };
 
@@ -155,7 +169,7 @@ impl<T: HidTransport> WLmouseDevice<T> {
             &[],
         ) && let Some(&p) = prof.first()
         {
-            dev.active_profile_1based = p.clamp(1, PROFILE_COUNT);
+            dev.active_profile_1based = p.clamp(1, profile.profile_count());
         }
 
         Ok(dev)
@@ -255,6 +269,18 @@ impl<T: HidTransport> Peripheral for WLmouseDevice<T> {
     fn as_profiles_mut(&mut self) -> Option<&mut dyn ProfileManager> {
         Some(self)
     }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        self.capabilities
+            .has_buttons()
+            .then_some(self as &dyn ButtonController)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
+        self.capabilities
+            .has_buttons()
+            .then_some(self as &mut dyn ButtonController)
+    }
 }
 
 impl<T: HidTransport> BatteryMonitor for WLmouseDevice<T> {
@@ -344,6 +370,22 @@ impl<T: HidTransport> PointerDevice for WLmouseDevice<T> {
             snap = snap.with_ripple_control(rc_raw.get(1).copied().unwrap_or(0) == 1);
         }
 
+        if let Ok(raw) = self.exchange(target::MOUSE, 0x03, page::DEVICE, cmd::READ_SLEEP, &[p])
+            && let Some(seconds) = decode_sleep(&raw)
+        {
+            snap = snap.with_sleep_timeout_s(seconds);
+        }
+        if let Ok(raw) = self.exchange(
+            target::MOUSE,
+            0x02,
+            page::PROFILE,
+            cmd::READ_ANGLE_TUNING,
+            &[p],
+        ) && let Some(&degrees) = raw.get(1)
+        {
+            snap = snap.with_angle_tuning_deg(i8::from_le_bytes([degrees]));
+        }
+
         Ok(snap)
     }
 
@@ -391,7 +433,15 @@ impl<T: HidTransport> PointerDevice for WLmouseDevice<T> {
 
     fn set_lod(&mut self, lod: LiftOffDistance) -> CoreResult<()> {
         self.pointer_caps.validate_lod(lod)?;
-        self.write_profile_field(page::PROFILE, cmd::WRITE_LOD, &[encode_lod(lod)?])
+        let code = encode_lod(lod)?;
+        if self.profile.is_beast_x_v2() {
+            return self.write_profile_field(
+                page::PROFILE,
+                cmd::WRITE_LOD,
+                &[code, LOD_MODE_STANDARD],
+            );
+        }
+        self.write_profile_field(page::PROFILE, cmd::WRITE_LOD, &[code])
     }
 
     fn set_debounce_ms(&mut self, debounce: DebounceMs) -> CoreResult<()> {
@@ -418,6 +468,53 @@ impl<T: HidTransport> PointerDevice for WLmouseDevice<T> {
             &[u8::from(enabled)],
         )
     }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let [_, high, low] = encode_sleep(self.active_profile_1based, seconds);
+        self.write_profile_field(page::DEVICE, cmd::WRITE_SLEEP, &[high, low])
+    }
+
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        self.pointer_caps.validate_angle_tuning(degrees)?;
+        self.write_profile_field(
+            page::PROFILE,
+            cmd::WRITE_ANGLE_TUNING,
+            &degrees.to_le_bytes(),
+        )
+    }
+}
+
+impl<T: HidTransport> PageAccess for WLmouseDevice<T> {
+    fn read(&mut self, length: u8, page: u8, command: u8, args: &[u8]) -> CoreResult<Vec<u8>> {
+        self.exchange(target::MOUSE, length, page, command, args)
+    }
+
+    fn write(&mut self, length: u8, page: u8, command: u8, args: &[u8]) -> CoreResult<()> {
+        self.exchange(target::MOUSE, length, page, command, args)?;
+        Ok(())
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.transport.is_dry_run()
+    }
+}
+
+impl<T: HidTransport> ButtonController for WLmouseDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        buttons::capabilities(BUTTONS)
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let profile = self.active_profile_1based;
+        buttons::read_buttons(self, profile, &buttons::capabilities(BUTTONS))
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let profile = self.active_profile_1based;
+        let capabilities = buttons::capabilities(BUTTONS);
+        buttons::set_button(self, profile, &capabilities, button, action)
+    }
 }
 
 impl<T: HidTransport> ProfileManager for WLmouseDevice<T> {
@@ -433,7 +530,11 @@ impl<T: HidTransport> ProfileManager for WLmouseDevice<T> {
             cmd::READ_ACTIVE_PROFILE,
             &[],
         )?;
-        let slot_1based = reply.first().copied().unwrap_or(1).clamp(1, PROFILE_COUNT);
+        let slot_1based = reply
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, self.profile_caps.slot_count);
         self.active_profile_1based = slot_1based;
         let active = ProfileSlot::new(slot_1based - 1);
         let profiles = (0..self.profile_caps.slot_count)
@@ -460,6 +561,9 @@ impl<T: HidTransport> ProfileManager for WLmouseDevice<T> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod simulator_tests;
 
 #[cfg(test)]
 mod tests {

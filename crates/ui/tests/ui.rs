@@ -10,9 +10,9 @@ use agnoperiph::app::{
     FOREGROUND_DEBOUNCE, LOAD_RETRY_INTERVAL, PROCESS_POLL_INTERVAL, READ_BACK_SETTLE,
 };
 use agnoperiph::backend::{
-    ApplyError, DeviceSnapshot, DeviceWarning, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID,
-    MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID, MockPeripheralService, PeripheralService,
-    PointerChange, SettingChange, UnavailableDevice,
+    ApplyError, DeviceSnapshot, DeviceWarning, MOCK_HITSCAN_ID, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID,
+    MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID, MockPeripheralService,
+    PeripheralService, PointerChange, SettingChange, UnavailableDevice,
 };
 use agnoperiph::device_watch::DEVICE_SCAN_INTERVAL;
 use agnoperiph::draft::ChangeId;
@@ -24,9 +24,10 @@ use agnoperiph::{
     AgnoPeriphApp, AppOptions, KeyboardTab, Route, device_element_id, unavailable_element_id,
 };
 use agnoperiph_core::{
-    BatteryStatus, ChargingState, ConnectionKind, CoreError, CoreResult, DeviceId, KeyCode,
-    KeyIndex, KeyTravelSample, LiftOffDistance, MacroActionKind, ModTapBinding, PollingRateHz,
-    ProfileSlot, RapidSwitchPair, RgbColor, RgbEffect, ToggleKeyBinding, TravelHundredthsMm,
+    BatteryStatus, ButtonAction, ButtonBinding, ButtonId, ButtonSnapshot, ChargingState,
+    ConnectionKind, CoreError, CoreResult, DeviceId, KeyCode, KeyIndex, KeyTravelSample,
+    LiftOffDistance, MacroActionKind, ModTapBinding, PointerSnapshot, PollingRateHz, ProfileSlot,
+    RapidSwitchPair, RgbColor, RgbEffect, ToggleKeyBinding, TravelHundredthsMm,
 };
 use agnoperiph_transport::{PacketOutcome, PacketTraceEntry};
 use gpui_kit::test::TestWindowExt;
@@ -5170,7 +5171,7 @@ impl PeripheralService for StallsOnKeyE {
 fn open_with_stalling_game_preset(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<AgnoPeriphApp>, Arc<Mutex<bool>>) {
-    use agnoperiph::game_profiles::{AppConfig, GameProfile, SavedKeyboardPreset};
+    use agnoperiph::game_profiles::{AppConfig, GameProfile, SavedPreset};
     use agnoperiph_core::{KeyHallEffectConfig, RapidTriggerConfig};
 
     let armed = Arc::new(Mutex::new(false));
@@ -5180,7 +5181,7 @@ fn open_with_stalling_game_preset(
     };
     service.set_dry_run(false);
     let mut config = AppConfig::default();
-    let mut game_preset = SavedKeyboardPreset::default();
+    let mut game_preset = SavedPreset::default();
     game_preset.has_hall_effect = true;
     game_preset.key_configs = [KEY_Q, KEY_E]
         .map(|key| {
@@ -5212,7 +5213,7 @@ fn open_with_stalling_game_preset(
 fn saved_desktop_preset(
     cx: &mut TestAppContext,
     app: &Entity<AgnoPeriphApp>,
-) -> agnoperiph::game_profiles::SavedKeyboardPreset {
+) -> agnoperiph::game_profiles::SavedPreset {
     cx.update(|cx| {
         app.read(cx).config().software_profiles[keyboard().as_str()]
             .slots
@@ -5235,7 +5236,7 @@ fn rapid_switch_pairs(
         .rapid_switch_pairs
 }
 
-fn saved_actuation(preset: &agnoperiph::game_profiles::SavedKeyboardPreset, key: u16) -> u16 {
+fn saved_actuation(preset: &agnoperiph::game_profiles::SavedPreset, key: u16) -> u16 {
     preset
         .key_configs
         .iter()
@@ -5297,4 +5298,256 @@ fn going_back_after_a_failed_switch_rewrites_the_keyboard(cx: &mut TestAppContex
     assert_eq!(key_actuation(cx, &app, KEY_Q), 120);
     assert_eq!(rapid_switch_pairs(cx, &app), desktop_pairs);
     assert!(cx.update(|cx| !app.read(cx).config().is_switch_unconfirmed(&keyboard())));
+}
+
+// ---- Mouse presets, buttons and full profile files -------------------------------------
+
+fn hitscan() -> DeviceId {
+    DeviceId::new(MOCK_HITSCAN_ID)
+}
+
+/// Picks the item at `ix` of the open drop-down menu, counting separators.
+fn pick_item(cx: &mut TestAppContext, handle: AnyWindowHandle, trigger: &'static str, ix: usize) {
+    click(cx, handle, trigger);
+    click(cx, handle, ix);
+}
+
+/// Position of "Disabled" in the action menu, after the clicks and the DPI actions.
+const DISABLED_ITEM: usize = 8;
+
+fn button_action(
+    cx: &mut TestAppContext,
+    app: &Entity<AgnoPeriphApp>,
+    button: ButtonId,
+) -> ButtonAction {
+    let buttons = device_snapshot(cx, app, &hitscan()).buttons.unwrap();
+    buttons.snapshot.action(button).unwrap()
+}
+
+fn sensor(cx: &mut TestAppContext, app: &Entity<AgnoPeriphApp>) -> PointerSnapshot {
+    device_snapshot(cx, app, &hitscan())
+        .pointer
+        .unwrap()
+        .snapshot
+}
+
+fn open_with_live_preset_mouse(
+    cx: &mut TestAppContext,
+    options: AppOptions,
+) -> (AnyWindowHandle, Entity<AgnoPeriphApp>) {
+    let service = MockPeripheralService::with_preset_mouse();
+    service.set_dry_run(false);
+    let opened = open_app_with(cx, service, options);
+    click(cx, opened.0, device_element_id(&hitscan()));
+    opened
+}
+
+#[gpui_kit::test]
+fn sleep_angle_and_buttons_are_staged_then_written(cx: &mut TestAppContext) {
+    let (handle, app) = open_with_live_preset_mouse(cx, AppOptions::default());
+    // 10 s, 30 s, 1 min, 5 min, 10 min, never.
+    pick_item(cx, handle, "sleep-timer", 5);
+    click(cx, handle, "angle-inc");
+    click(cx, handle, "angle-inc");
+    pick_item(cx, handle, "button-action-back", DISABLED_ITEM);
+    assert_eq!(
+        pending_ids(cx, &app),
+        vec![
+            ChangeId::SleepTimeout,
+            ChangeId::AngleTuning,
+            ChangeId::Button(ButtonId::Back),
+        ]
+    );
+    assert_eq!(sensor(cx, &app).sleep_timeout_s, Some(60));
+
+    apply(cx, handle);
+    let state = sensor(cx, &app);
+    assert_eq!(
+        (state.sleep_timeout_s, state.angle_tuning_deg),
+        (Some(0), Some(2))
+    );
+    assert_eq!(
+        button_action(cx, &app, ButtonId::Back),
+        ButtonAction::Disabled
+    );
+
+    click(cx, handle, "default-buttons");
+    apply(cx, handle);
+    assert_eq!(
+        button_action(cx, &app, ButtonId::Back),
+        ButtonId::Back.default_action()
+    );
+}
+
+#[gpui_kit::test]
+fn a_button_can_send_a_key_with_modifiers(cx: &mut TestAppContext) {
+    let (handle, app) = open_with_live_preset_mouse(cx, AppOptions::default());
+    // A profile file is the short way to a key binding; the menu needs hover for submenus.
+    let key = |modifiers| ButtonAction::Key {
+        modifiers,
+        usage: 0x04,
+    };
+    let mut profile = agnoperiph_core::ExportedProfile::new("Keys");
+    profile.buttons = Some(ButtonSnapshot::new(vec![ButtonBinding::new(
+        ButtonId::Forward,
+        key(0),
+    )]));
+    app.update(cx, |app, cx| app.import_profile(profile, cx));
+    settle(cx, handle);
+    click(cx, handle, "button-modifier-forward-ctrl");
+    click(cx, handle, "button-modifier-forward-shift");
+    apply(cx, handle);
+    assert_eq!(button_action(cx, &app, ButtonId::Forward), key(0x03));
+}
+
+#[gpui_kit::test]
+fn a_mouse_without_onboard_profiles_switches_presets(cx: &mut TestAppContext) {
+    let (handle, app) = open_with_live_preset_mouse(cx, AppOptions::default());
+    assert_eq!(active_slot(cx, &app, &hitscan()), Some(0));
+    let default = sensor(cx, &app);
+
+    // An unused preset starts as a copy of what the mouse has.
+    click(cx, handle, ("preset", 1u64));
+    assert_eq!(sensor(cx, &app), default);
+    click(cx, handle, ("dpi-inc", 0u64));
+    click(cx, handle, ("polling-rate", 4000u64));
+    pick_item(cx, handle, "button-action-back", DISABLED_ITEM);
+    apply(cx, handle);
+    click(cx, handle, ("dpi-active", 2u64));
+    let game = sensor(cx, &app);
+    assert_ne!(game, default);
+
+    click(cx, handle, ("preset", 0u64));
+    assert_eq!(active_slot(cx, &app, &hitscan()), Some(0));
+    assert_eq!(sensor(cx, &app), default);
+    assert_eq!(
+        button_action(cx, &app, ButtonId::Back),
+        ButtonId::Back.default_action()
+    );
+    click(cx, handle, ("preset", 1u64));
+    assert_eq!(sensor(cx, &app), game);
+    assert_eq!(
+        button_action(cx, &app, ButtonId::Back),
+        ButtonAction::Disabled
+    );
+}
+
+#[gpui_kit::test]
+fn a_dpi_stage_picked_on_the_mouse_stays_with_its_preset(cx: &mut TestAppContext) {
+    let service = Arc::new(MockPeripheralService::with_preset_mouse());
+    service.set_dry_run(false);
+    let (handle, app) = open_shared_app(cx, service.clone(), AppOptions::default());
+    click(cx, handle, device_element_id(&hitscan()));
+    service.simulate_hardware_change(&hitscan(), |stored| {
+        stored.pointer.as_mut().unwrap().snapshot.active_dpi_stage = 2;
+    });
+    click(cx, handle, ("preset", 1u64));
+    click(cx, handle, ("dpi-active", 0u64));
+    click(cx, handle, ("preset", 0u64));
+    assert_eq!(sensor(cx, &app).active_dpi_stage, 2);
+}
+
+#[gpui_kit::test]
+fn a_game_switches_the_mouse_preset(cx: &mut TestAppContext) {
+    use agnoperiph::game_profiles::{AppConfig, GameProfile};
+
+    let mut config = AppConfig::default();
+    let mut game = GameProfile::new("cs2", "CS2", "cs2.exe", r"C:\Games\cs2.exe");
+    game.device_targets.insert(hitscan().as_str().to_owned(), 1);
+    config.upsert_game_profile(game);
+    config
+        .default_targets
+        .insert(hitscan().as_str().to_owned(), 0);
+    let (handle, app) = open_with_live_preset_mouse(cx, AppOptions::default().with_config(config));
+    click(cx, handle, ("preset", 1u64));
+    click(cx, handle, ("dpi-inc", 0u64));
+    apply(cx, handle);
+    let tuned = sensor(cx, &app);
+    click(cx, handle, ("preset", 0u64));
+    assert_ne!(sensor(cx, &app), tuned);
+
+    let running = HashSet::from(["cs2.exe".to_owned()]);
+    app.update(cx, |app, cx| app.handle_running_exes(&running, cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &hitscan()), Some(1));
+    assert_eq!(sensor(cx, &app), tuned);
+    app.update(cx, |app, cx| app.handle_running_exes(&HashSet::new(), cx));
+    settle(cx, handle);
+    assert_eq!(active_slot(cx, &app, &hitscan()), Some(0));
+}
+
+#[gpui_kit::test]
+fn a_profile_file_restores_paired_keys_bindings_and_macros(cx: &mut TestAppContext) {
+    let service = MockPeripheralService::new();
+    service.set_dry_run(false);
+    let (handle, app) = open_app(cx, service);
+    click(cx, handle, device_element_id(&keyboard()));
+    let original = keyboard_snapshot(cx, &app);
+    let (_, json) = cx
+        .update(|cx| app.read(cx).export_profile_json())
+        .expect("keyboard exports");
+
+    // A file from the same keyboard without any of those parts clears them.
+    let mut empty: agnoperiph_core::ExportedProfile = serde_json::from_str(&json).unwrap();
+    let he = empty.hall_effect.as_mut().unwrap();
+    he.socd_pairs.clear();
+    he.rapid_switch_pairs.clear();
+    he.dks_bindings.clear();
+    he.dks_keys.clear();
+    he.mod_tap_bindings.clear();
+    he.toggle_bindings.clear();
+    empty.keymap.as_mut().unwrap().layers[1][usize::from(KEY_Q)] = KeyCode::new(0, 0x05);
+    for slot in empty.macros.as_mut().unwrap() {
+        slot.steps.clear();
+    }
+    app.update(cx, |app, cx| app.import_profile(empty, cx));
+    settle(cx, handle);
+    let ids = pending_ids(cx, &app);
+    assert_eq!(
+        ids,
+        vec![ChangeId::KeyFunctions, ChangeId::Keymap, ChangeId::Macros]
+    );
+    apply(cx, handle);
+    assert_eq!(pending_ids(cx, &app), Vec::<ChangeId>::new());
+    let cleared = keyboard_snapshot(cx, &app);
+    let functions = cleared.hall_effect.as_ref().unwrap();
+    assert_eq!(functions.snapshot.socd_pairs, []);
+    assert_eq!(functions.snapshot.dks_bindings, []);
+
+    let profile = serde_json::from_str(&json).unwrap();
+    app.update(cx, |app, cx| app.import_profile(profile, cx));
+    settle(cx, handle);
+    apply(cx, handle);
+    let restored = keyboard_snapshot(cx, &app);
+    assert_eq!(restored.hall_effect, original.hall_effect);
+    assert_eq!(restored.keymap, original.keymap);
+    assert_eq!(restored.macros, original.macros);
+}
+
+#[gpui_kit::test]
+fn reporting_a_device_copies_the_report_and_opens_github(cx: &mut TestAppContext) {
+    let system = Arc::new(RecordingSystem::new());
+    let options = AppOptions::default().with_system(system.clone());
+    let (handle, app) = open_with_live_preset_mouse(cx, options);
+    let open = |cx: &mut TestAppContext| {
+        // Import, export, separator, copy diagnostics, report.
+        pick_item(cx, handle, "profile-file-menu", 4);
+    };
+    open(cx);
+    assert!(exists(cx, handle, "report-confirm"));
+    assert_eq!(system.take_opened(), [""; 0]);
+    click(cx, handle, "report-cancel");
+    assert_eq!(system.take_opened(), [""; 0]);
+
+    open(cx);
+    click(cx, handle, "report-confirm");
+    // The address carries nothing about the user or the device.
+    assert_eq!(
+        system.take_opened(),
+        vec!["https://github.com/D9theCoder/AgnoPeriph/issues/new/choose".to_owned()]
+    );
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let report = copied.expect("the report is on the clipboard");
+    assert!(report.contains("- Buttons: right=Right click"));
+    assert_eq!(report, cx.update(|cx| app.read(cx).diagnostic_report()));
 }

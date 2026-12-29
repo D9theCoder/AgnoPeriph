@@ -23,6 +23,9 @@
 | WLmouse 1K Receiver | `0xA882` | — | 1000 Hz |
 | WLmouse Beast X | `0xA883` | `0xA884` | 8000 Hz |
 | WLmouse Beast Mini | `0xA885` | `0xA886` | 8000 Hz |
+| WLmouse Beast X V2 | `0xA856` | `0xA857` | 8000 Hz |
+
+The Beast X V2 has a newer sensor: 50 to 50,000 DPI in steps of 1, and three profiles.
 
 ## 2. Framing
 
@@ -48,6 +51,7 @@ Bytes 6..63 : Arguments / response payload (zero-padded)
 | `0x02` | `0x00` | `0x83` | `0x02` | `[]` | `[charging (0/1), percent (0..=100)]` |
 | `0x02` | `0x00` | `0x85` | `0x01` | `[]` | `[active_profile_1based]` (`1..=4`) |
 | `0x02` | `0x00` | `0x88` | `0x02` | `[profile]` | `[profile, debounce_ms]` (`0..=15`) |
+| `0x02` | `0x00` | `0x87` | `0x03` | `[profile]` | `[profile, seconds_hi, seconds_lo]` (`0xFFFF` = never) |
 | `0x02` | `0x01` | `0x80` | `0x02` | `[profile]` | `[profile, polling_code]` (`0x08`=125, `0x04`=250, `0x02`=500, `0x01`/`0x10`=1000, `0x20`=2000, `0x40`=4000, `0x80`=8000) |
 | `0x02` | `0x01` | `0x81` | `0x0A` | `[profile, 6]` | `[profile, count, count × (x_hi, x_lo, y_hi, y_lo)]` |
 | `0x02` | `0x01` | `0x82` | `0x02` | `[profile]` | `[profile, active_stage_1based]` |
@@ -55,12 +59,15 @@ Bytes 6..63 : Arguments / response payload (zero-padded)
 | `0x02` | `0x01` | `0x88` | `0x02` | `[profile]` | `[profile, lod]` (`0x87`=0.7mm, `0x01`=1.0mm, `0x02`=2.0mm) |
 | `0x02` | `0x01` | `0x89` | `0x02` | `[profile]` | `[profile, motion_sync (0/1)]` |
 | `0x02` | `0x01` | `0x8A` | `0x02` | `[profile]` | `[profile, ripple_control (0/1)]` |
+| `0x02` | `0x01` | `0x94` | `0x02` | `[profile]` | `[profile, degrees]` (signed) |
+| `0x02` | `0x03` | `0x80` | `0x0F` | `[profile, button, 0, 0xFF, 0x0A]` | Beast X V2 only: button record, see `xvi-page-command.md` section 6 |
 
 ## 4. Write Commands
 
 | Target | Page | Cmd | Args | Effect |
 | --- | --- | --- | --- | --- |
 | `0x02` | `0x00` | `0x08` | `[profile, debounce_ms]` | Sets click debounce (`0..=15` ms) |
+| `0x02` | `0x00` | `0x07` | `[profile, seconds_hi, seconds_lo]` | Sets the sleep timer (never, 30, 60, 120, 300, 600, 1800 s) |
 | `0x02` | `0x01` | `0x00` | `[profile, polling_code]` | Sets polling rate |
 | `0x02` | `0x01` | `0x01` | `[profile, count, stages...]` | Writes DPI stages (`50..=30000`, step 50, up to 6 stages) |
 | `0x02` | `0x01` | `0x02` | `[profile, stage_1based]` | Selects active DPI stage |
@@ -68,6 +75,11 @@ Bytes 6..63 : Arguments / response payload (zero-padded)
 | `0x02` | `0x01` | `0x08` | `[profile, lod_code]` | Sets LOD (`0x87`=0.7mm, `0x01`=1.0mm, `0x02`=2.0mm) |
 | `0x02` | `0x01` | `0x09` | `[profile, 0\|1]` | Sets Motion Sync |
 | `0x02` | `0x01` | `0x0A` | `[profile, 0\|1]` | Sets Ripple Control |
+| `0x02` | `0x01` | `0x14` | `[profile, degrees]` | Sets the sensor angle (-30 to 30) |
+| `0x02` | `0x03` | `0x00` | `[profile, button, 0, function, size, data…]` | Beast X V2 only: assigns one button |
+
+On the Beast X V2, the lift-off write has one more byte: `[profile, lod_code, 0x03]`. `3` is standard tracking.
 
 ## 5. Evidence Sources
 - `OpenMouse-Project/mouse-protocol` (`src/compx/codec.ts`, `src/wlmouse/index.ts`, `src/drivers/wlmouse/hid.ts`, `src/drivers/vendors.ts`).
+- Sleep timer, angle, buttons and Beast X V2, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/wlmouse/beast-x-v2.ts`, `src/drivers/wlmouse/hid.ts`. Checked against a simulated device only.

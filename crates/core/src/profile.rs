@@ -1,5 +1,6 @@
 //! Brand-agnostic onboard hardware profile slot management.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -171,6 +172,12 @@ pub struct ExportedProfile {
     pub rgb_zones: Vec<crate::rgb::RgbZoneState>,
     #[serde(default)]
     pub keyboard_config: Option<crate::keyboard::KeyboardConfigSnapshot>,
+    #[serde(default)]
+    pub buttons: Option<crate::buttons::ButtonSnapshot>,
+    #[serde(default)]
+    pub keymap: Option<crate::keyboard::KeymapSnapshot>,
+    #[serde(default)]
+    pub macros: Option<Vec<crate::keyboard::MacroSlot>>,
 }
 
 /// Portable Hall Effect keyboard tuning section inside [`ExportedProfile`].
@@ -185,6 +192,8 @@ pub struct ExportedHallEffectProfile {
     pub socd_pairs: Vec<crate::hall_effect::SocdPair>,
     pub rapid_switch_pairs: Vec<crate::hall_effect::RapidSwitchPair>,
     pub dks_bindings: Vec<crate::hall_effect::DksBinding>,
+    /// The key that triggers each DKS slot. Files from older versions have none.
+    pub dks_keys: BTreeMap<u16, crate::hall_effect::KeyIndex>,
     pub mod_tap_bindings: Vec<crate::hall_effect::ModTapBinding>,
     pub toggle_bindings: Vec<crate::hall_effect::ToggleKeyBinding>,
 }
@@ -201,6 +210,9 @@ impl ExportedProfile {
             hall_effect: None,
             rgb_zones: Vec::new(),
             keyboard_config: None,
+            buttons: None,
+            keymap: None,
+            macros: None,
         }
     }
 
@@ -231,6 +243,21 @@ impl ExportedProfile {
 
     pub fn with_keyboard_config(mut self, config: crate::keyboard::KeyboardConfigSnapshot) -> Self {
         self.keyboard_config = Some(config);
+        self
+    }
+
+    pub fn with_buttons(mut self, buttons: crate::buttons::ButtonSnapshot) -> Self {
+        self.buttons = Some(buttons);
+        self
+    }
+
+    pub fn with_keymap(mut self, keymap: crate::keyboard::KeymapSnapshot) -> Self {
+        self.keymap = Some(keymap);
+        self
+    }
+
+    pub fn with_macros(mut self, macros: Vec<crate::keyboard::MacroSlot>) -> Self {
+        self.macros = Some(macros);
         self
     }
 

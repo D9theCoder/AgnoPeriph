@@ -81,8 +81,16 @@ TX: [0x08 (Report ID), cmd, 0x00, addr_hi, addr_lo, len, d0..d9, checksum]
 | `0x00AD` | 2 | Auto-sleep timeout (`× 10 s`) scalar pair |
 | `0x00AF` | 2 | Angle Snapping / Linear Correction (`0`/`1`) scalar pair |
 | `0x00B1` | 2 | Ripple Control (`0`/`1`) scalar pair |
+| `0x0060` | `4 × 6` | Button table. Records in `compx-report8.md` section 5, slots 0 to 5 |
+
+The sleep timer offers 10, 30, 60, 120, 300, 600 and 1800 s on the VGN F2 (`FB56`, `FB57`) and 30, 60, 120, 300, 600 and 1800 s on the others.
+
+Button writes are on only for the products that the reference documents: `0x3554` with `FB56`, `FB57`, `F58C`, `F58E` and `F58F`. The VGN F2 has no wheel actions. Other ATK mice may use the same table, but no source confirms it.
+
+Above 30,000 DPI the sensor stores steps of 100. The driver refuses a value between two steps.
 
 ---
 
 ## 4. Evidence Sources
 - `OpenMouse-Project/mouse-protocol` (`src/atk/index.ts`, `src/vgn/index.ts`, `src/drivers/atk/products.ts`, `src/drivers/atk/hid.ts`, `src/drivers/vgn/hid.ts`, `src/drivers/atk/device-catalog.generated.ts`).
+- Sleep timer and buttons, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/drivers/vgn/hid.ts`, `src/drivers/atk/hid.ts`, `src/atk/index.ts`. Checked against a simulated device only.

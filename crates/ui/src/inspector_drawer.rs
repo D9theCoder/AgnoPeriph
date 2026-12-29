@@ -81,6 +81,11 @@ pub(crate) fn build_diagnostic_report(app: &AgnoPeriphApp) -> String {
         }
     }
 
+    let serials: Vec<&str> = app
+        .devices()
+        .iter()
+        .filter_map(|device| device.info.serial_number.as_deref())
+        .collect();
     let packets = app.recorded_packets();
     let start = packets.len().saturating_sub(DIAGNOSTIC_TRACE_LIMIT);
     let slice = &packets[start..];
@@ -99,7 +104,7 @@ pub(crate) fn build_diagnostic_report(app: &AgnoPeriphApp) -> String {
                 PacketDirection::HostToDevice => "TX",
                 PacketDirection::DeviceToHost => "RX",
             };
-            let hex = entry.hex_spaced();
+            let hex = hex_without_serials(&entry.bytes, &serials);
             match &entry.note {
                 Some(note) => {
                     let _ = writeln!(
@@ -121,6 +126,19 @@ pub(crate) fn build_diagnostic_report(app: &AgnoPeriphApp) -> String {
     }
 
     out
+}
+
+/// Spaced hex of a frame, with `**` for the bytes that spell one of `serials` in ASCII.
+fn hex_without_serials(bytes: &[u8], serials: &[&str]) -> String {
+    let mut hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+    for serial in serials.iter().filter(|serial| !serial.is_empty()) {
+        for (at, window) in bytes.windows(serial.len()).enumerate() {
+            if window == serial.as_bytes() {
+                hex[at..at + serial.len()].fill("**".to_owned());
+            }
+        }
+    }
+    hex.join(" ")
 }
 
 fn write_device_details(out: &mut String, device: &DeviceSnapshot) {
@@ -172,6 +190,9 @@ fn write_device_details(out: &mut String, device: &DeviceSnapshot) {
     if caps.has_keyboard_config() {
         cap_names.push("keyboard_config");
     }
+    if caps.has_buttons() {
+        cap_names.push("buttons");
+    }
     let _ = writeln!(
         out,
         "- Capabilities: {}",
@@ -216,6 +237,27 @@ fn write_device_details(out: &mut String, device: &DeviceSnapshot) {
             caps.dpi_step,
             rates.join(", "),
         );
+        let _ = writeln!(
+            out,
+            "- Sensor options: lod={:?}, debounce={:?}, motion_sync={:?}, angle_snapping={:?}, ripple_control={:?}, sleep_s={:?}, angle_deg={:?}",
+            snap.lod,
+            snap.debounce_ms.map(agnoperiph_core::DebounceMs::value),
+            snap.motion_sync,
+            snap.angle_snapping,
+            snap.ripple_control,
+            snap.sleep_timeout_s,
+            snap.angle_tuning_deg,
+        );
+    }
+
+    if let Some(buttons) = &device.buttons {
+        let bindings: Vec<String> = buttons
+            .snapshot
+            .bindings
+            .iter()
+            .map(|b| format!("{}={}", b.button.slug(), b.action))
+            .collect();
+        let _ = writeln!(out, "- Buttons: {}", bindings.join(", "));
     }
 
     if let Some(profiles) = &device.profiles {
@@ -499,4 +541,19 @@ fn render_row(entry: &FormattedPacket, theme: &Theme) -> impl IntoElement + use<
                 .child(entry.device_label.clone()),
         )
         .test_support()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_without_serials;
+
+    #[test]
+    fn a_serial_in_a_reply_is_masked() {
+        let reply = [&[0x02, 0x82][..], b"PM42", &[0x00]].concat();
+        assert_eq!(
+            hex_without_serials(&reply, &["", "PM42"]),
+            "02 82 ** ** ** ** 00"
+        );
+        assert_eq!(hex_without_serials(&[0x02], &["PM42"]), "02");
+    }
 }

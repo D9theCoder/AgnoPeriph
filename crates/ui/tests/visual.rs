@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agnoperiph::backend::{
-    MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID,
-    MockPeripheralService, PeripheralService, UnavailableDevice,
+    MOCK_HITSCAN_ID, MOCK_KEYBOARD_ID, MOCK_MOUSE_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID,
+    MOCK_WOOTING_ID, MockPeripheralService, PeripheralService, UnavailableDevice,
 };
 use agnoperiph::game_profiles::{ConfigLoadError, DetectedGame, GameSource};
 use agnoperiph::key_tester::LIVE_POLL_INTERVAL;
@@ -932,5 +932,50 @@ fn capture_config_notice() {
             set_theme(&mut cx, handle, mode);
             save(&mut cx, handle, &format!("{name}-{suffix}"));
         }
+    }
+}
+
+/// A mouse without onboard profiles: presets, buttons, sleep timer, angle, import and report.
+#[test]
+#[ignore = "needs a GPU adapter; run with --ignored to write PNGs"]
+fn capture_preset_mouse_screens() {
+    let mut cx = headless();
+    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let open_mouse = |cx: &mut HeadlessAppContext, height: f32| {
+            let opened = open_with(cx, MockPeripheralService::with_preset_mouse(), height);
+            set_theme(cx, opened.0, mode);
+            click(
+                cx,
+                opened.0,
+                device_element_id(&DeviceId::new(MOCK_HITSCAN_ID)),
+            );
+            opened
+        };
+        let (handle, app) = open_mouse(&mut cx, 1500.);
+        save(&mut cx, handle, &format!("preset-mouse-{suffix}"));
+        let (_, json) = cx
+            .update(|cx| app.read(cx).export_profile_json())
+            .expect("mouse exports");
+        click(&mut cx, handle, "angle-inc");
+        click(&mut cx, handle, "button-action-back");
+        save(&mut cx, handle, &format!("preset-mouse-actions-{suffix}"));
+        click(&mut cx, handle, 8usize);
+        save(&mut cx, handle, &format!("preset-mouse-pending-{suffix}"));
+
+        let (handle, app) = open_mouse(&mut cx, HEIGHT);
+        save(&mut cx, handle, &format!("preset-mouse-short-{suffix}"));
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_import_preview("Hyperlight.json", &json, window, cx);
+            });
+        })
+        .unwrap();
+        save(&mut cx, handle, &format!("preset-mouse-import-{suffix}"));
+
+        let (handle, _) = open_mouse(&mut cx, HEIGHT);
+        click(&mut cx, handle, "profile-file-menu");
+        save(&mut cx, handle, &format!("preset-mouse-menu-{suffix}"));
+        click(&mut cx, handle, 4usize);
+        save(&mut cx, handle, &format!("preset-mouse-report-{suffix}"));
     }
 }

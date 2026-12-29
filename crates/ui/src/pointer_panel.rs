@@ -6,7 +6,9 @@ use agnoperiph_core::{
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, Sizable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
-    h_flex, v_flex,
+    h_flex,
+    menu::{DropdownMenu, PopupMenuItem},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,7 +16,7 @@ use gpui_kit::*;
 use crate::app::AgnoPeriphApp;
 use crate::backend::{DeviceSnapshot, PointerChange, PointerState, SettingChange};
 use crate::design::{DISPLAY_FONT, KEY_FONT, dp, tabular, tokens};
-use crate::draft::{ChangeId, EditKey};
+use crate::draft::{ChangeId, EditKey, angle_label, sleep_label};
 use crate::widgets::{
     MarkedSwitch, device_setting_row, panel, panel_head, segment, segmented, stepper,
 };
@@ -95,6 +97,8 @@ impl AgnoPeriphApp {
             PointerChange::MotionSync(_) => ChangeId::MotionSync,
             PointerChange::AngleSnapping(_) => ChangeId::AngleSnapping,
             PointerChange::RippleControl(_) => ChangeId::RippleControl,
+            PointerChange::SleepTimeout(_) => ChangeId::SleepTimeout,
+            PointerChange::AngleTuning(_) => ChangeId::AngleTuning,
             _ => return,
         };
         self.edit_draft(
@@ -109,6 +113,8 @@ impl AgnoPeriphApp {
                     PointerChange::MotionSync(on) => p.motion_sync = Some(on),
                     PointerChange::AngleSnapping(on) => p.angle_snapping = Some(on),
                     PointerChange::RippleControl(on) => p.ripple_control = Some(on),
+                    PointerChange::SleepTimeout(seconds) => p.sleep_timeout_s = Some(seconds),
+                    PointerChange::AngleTuning(degrees) => p.angle_tuning_deg = Some(degrees),
                     _ => {}
                 }
             },
@@ -161,6 +167,12 @@ pub(crate) fn render(
         .gap(dp(GAP))
         .child(stages)
         .child(columns)
+        .children(crate::button_panel::render(
+            app,
+            device,
+            workspace_width,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -624,7 +636,57 @@ fn render_reporting(
             cx,
         ));
     }
+
+    if let Some(current) = pointer
+        .snapshot
+        .sleep_timeout_s
+        .filter(|_| !pointer.capabilities.sleep_options_s.is_empty())
+    {
+        group = group.child(device_setting_row(
+            "Sleep timer",
+            Some("Idle time before the mouse sleeps to save its battery.".into()),
+            sleep_chooser(pointer, current, busy, cx),
+            false,
+            saved.sleep_timeout_s.is_some_and(|s| s != current),
+            cx,
+        ));
+    }
     group
+}
+
+fn sleep_chooser(
+    pointer: &PointerState,
+    current: u16,
+    busy: bool,
+    cx: &mut Context<AgnoPeriphApp>,
+) -> impl IntoElement + use<> {
+    let app = cx.entity().downgrade();
+    let mut options = pointer.capabilities.sleep_options_s.clone();
+    // "Never" is the longest choice.
+    options.sort_by_key(|seconds| (*seconds == 0, *seconds));
+    Button::new("sleep-timer")
+        .outline()
+        .h(dp(28.))
+        .label(sleep_label(current))
+        .accessibility_label(format!("Sleep timer: {}", sleep_label(current)))
+        .dropdown_caret(true)
+        .disabled(busy)
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.scrollable(true).max_h(px(320.));
+            for &seconds in &options {
+                let app = app.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(sleep_label(seconds))
+                        .checked(seconds == current)
+                        .on_click(move |_, _, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                this.stage_pointer(PointerChange::SleepTimeout(seconds), cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        })
 }
 
 /// On/off sensor features that share one switch row.
@@ -694,9 +756,14 @@ fn render_sensor_options(
                 .map(|enabled| (kind, enabled))
         })
         .collect();
-    if supported.is_empty() {
+    let angle = pointer
+        .capabilities
+        .angle_tuning_range
+        .zip(pointer.snapshot.angle_tuning_deg);
+    if supported.is_empty() && angle.is_none() {
         return None;
     }
+    let has_switches = !supported.is_empty();
     let mut group = panel("pointer-sensor", cx).child(panel_head("Sensor"));
     for (ix, (kind, enabled)) in supported.into_iter().enumerate() {
         let switch = MarkedSwitch::new(kind.id())
@@ -715,6 +782,36 @@ fn render_sensor_options(
             switch,
             ix == 0,
             is_pending,
+            cx,
+        ));
+    }
+    if let Some(((min, max), current)) = angle {
+        let step_by = move |sign: i8| {
+            move |this: &mut AgnoPeriphApp,
+                  event: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<AgnoPeriphApp>| {
+                let step = if event.modifiers().shift { 5 } else { 1 };
+                let next = current.saturating_add(sign * step).clamp(min, max);
+                this.stage_pointer(PointerChange::AngleTuning(next), cx);
+            }
+        };
+        let left = Button::new("angle-dec")
+            .accessibility_label("Rotate the sensor left")
+            .tooltip("Hold Shift for 5°")
+            .disabled(busy || current <= min)
+            .on_click(cx.listener(step_by(-1)));
+        let right = Button::new("angle-inc")
+            .accessibility_label("Rotate the sensor right")
+            .tooltip("Hold Shift for 5°")
+            .disabled(busy || current >= max)
+            .on_click(cx.listener(step_by(1)));
+        group = group.child(device_setting_row(
+            "Angle tuning",
+            Some("Rotates the sensor to match how you hold the mouse.".into()),
+            stepper(left, angle_label(current), "", right, cx),
+            !has_switches,
+            saved.angle_tuning_deg.is_some_and(|s| s != current),
             cx,
         ));
     }

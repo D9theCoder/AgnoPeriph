@@ -10,12 +10,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId,
-    DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, MacroCapabilities,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo,
+    DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, MacroCapabilities,
     MacroController, MacroSlot, Peripheral, PointerCapabilities, PointerDevice, PointerSnapshot,
     PollingRateHz, ProfileCapabilities, ProfileInfo, ProfileManager, ProfileMode, ProfileSlot,
     ProfileSnapshot, VendorKind,
 };
+use agnoperiph_driver_compx::buttons::{self, KeyTable, RECORD_LEN, SIX_BUTTONS};
+use agnoperiph_driver_compx::protocol::{SLEEP_UNIT_S, SLEEP_UNITS_LAMZU, sleep_options_s};
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink, ReadMatch};
 
 use crate::atlantis::{
@@ -139,7 +142,8 @@ impl<T: HidTransport> LamzuAtlantisDevice<T> {
         .with_debounce_range_ms(0, flash::MAX_DEBOUNCE_MS)
         .with_motion_sync(true)
         .with_angle_snapping(true)
-        .with_ripple_control(true);
+        .with_ripple_control(true)
+        .with_sleep_options_s(sleep_options_s(SLEEP_UNITS_LAMZU));
 
         let mut info = DeviceInfo::new(
             stable_id,
@@ -160,7 +164,8 @@ impl<T: HidTransport> LamzuAtlantisDevice<T> {
             capabilities: Capabilities::empty()
                 .with_pointer(true)
                 .with_battery(true)
-                .with_profiles(true),
+                .with_profiles(true)
+                .with_buttons(true),
             pointer_caps,
             profile_caps: ProfileCapabilities::new(flash::PROFILE_COUNT, false, false),
         };
@@ -334,6 +339,14 @@ impl<T: HidTransport> Peripheral for LamzuAtlantisDevice<T> {
     }
 
     fn as_profiles_mut(&mut self) -> Option<&mut dyn ProfileManager> {
+        Some(self)
+    }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        Some(self)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
         Some(self)
     }
 
@@ -554,12 +567,16 @@ impl<T: HidTransport> PointerDevice for LamzuAtlantisDevice<T> {
         let angle_snapping = self.read_flash_u8(flash::ANGLE_SNAPPING)? != 0;
         let ripple_control = self.read_flash_u8(flash::RIPPLE_CONTROL)? != 0;
 
-        Ok(PointerSnapshot::new(active_stage, stages, polling_rate)
+        let mut state = PointerSnapshot::new(active_stage, stages, polling_rate)
             .with_lod(lod)
             .with_debounce_ms(debounce)
             .with_motion_sync(motion_sync)
             .with_angle_snapping(angle_snapping)
-            .with_ripple_control(ripple_control))
+            .with_ripple_control(ripple_control);
+        if let Ok(units) = self.read_flash_u8(flash::SLEEP) {
+            state = state.with_sleep_timeout_s(u16::from(units) * SLEEP_UNIT_S);
+        }
+        Ok(state)
     }
 
     fn set_dpi_stages(&mut self, stages: &[DpiStage], active_ix: u8) -> CoreResult<()> {
@@ -616,6 +633,42 @@ impl<T: HidTransport> PointerDevice for LamzuAtlantisDevice<T> {
     fn set_ripple_control(&mut self, enabled: bool) -> CoreResult<()> {
         self.write_flash_u8(flash::RIPPLE_CONTROL, u8::from(enabled))
     }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let units = u8::try_from(seconds / SLEEP_UNIT_S).unwrap_or(u8::MAX);
+        self.write_flash_u8(flash::SLEEP, units)
+    }
+}
+
+impl<T: HidTransport> KeyTable for LamzuAtlantisDevice<T> {
+    fn read_record(&mut self, address: u16) -> CoreResult<Vec<u8>> {
+        self.read_flash_raw(address, RECORD_LEN)
+    }
+
+    fn write_record(&mut self, address: u16, record: &[u8; RECORD_LEN]) -> CoreResult<()> {
+        self.write_flash_raw(address, record)
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.transport.is_dry_run()
+    }
+}
+
+impl<T: HidTransport> ButtonController for LamzuAtlantisDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        ButtonCapabilities::new(SIX_BUTTONS.to_vec(), ButtonAction::BASIC.to_vec())
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let capabilities = self.button_capabilities();
+        buttons::read_buttons(self, &capabilities)
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let capabilities = self.button_capabilities();
+        buttons::set_button(self, &capabilities, button, action)
+    }
 }
 
 impl<T: HidTransport> ProfileManager for LamzuAtlantisDevice<T> {
@@ -643,6 +696,9 @@ impl<T: HidTransport> ProfileManager for LamzuAtlantisDevice<T> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod simulator_tests;
 
 #[cfg(test)]
 mod tests {
@@ -783,6 +839,12 @@ mod tests {
             flash::RIPPLE_CONTROL,
             2,
             &seal_field(&[0]),
+        ));
+        mock.push_input_response(reply_frame(
+            Command::ReadFlash,
+            flash::SLEEP,
+            2,
+            &seal_field(&[30]),
         ));
         // Active profile -> slot 2
         mock.push_input_response(reply_frame(Command::ReadActiveProfile, 0, 1, &[2]));

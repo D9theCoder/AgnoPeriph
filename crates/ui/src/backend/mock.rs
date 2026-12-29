@@ -5,21 +5,22 @@ use std::sync::{Arc, Mutex};
 
 mod brands;
 
-pub use brands::{MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID};
+pub use brands::{MOCK_HITSCAN_ID, MOCK_PULSAR_ID, MOCK_RAZER_ID, MOCK_VIA_ID, MOCK_WOOTING_ID};
 
 use agnoperiph_core::{
-    BatteryStatus, Brightness, CalibrationStatus, Capabilities, ChargingState, ConnectionKind,
-    CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo, DksBinding, DksStageAction,
-    DksTriggerDirection, DpiStage, DpiValue, HallEffectCapabilities, HallEffectSnapshot, KeyCode,
-    KeyHallEffectConfig, KeyIndex, KeyTravelSample, KeyboardConfigCapabilities,
-    KeyboardConfigSnapshot, KeymapCapabilities, KeymapSnapshot, LiftOffDistance, MacroActionKind,
-    MacroCapabilities, MacroSlot, MacroStep, MouseButton, PointerCapabilities, PointerSnapshot,
-    PollingRateHz, ProfileCapabilities, ProfileInfo, ProfileMode, ProfileSlot, ProfileSnapshot,
-    RapidSwitchPair, RapidTriggerConfig, RgbCapabilities, RgbColor, RgbEffect, RgbEffectKind,
-    RgbSnapshot, RgbZoneId, RgbZoneInfo, RgbZoneState, SocdMode, SocdPair, TravelHundredthsMm,
-    VendorKind,
+    BatteryStatus, Brightness, ButtonAction, ButtonBinding, ButtonCapabilities, ButtonId,
+    ButtonSnapshot, CalibrationStatus, Capabilities, ChargingState, ConnectionKind, CoreError,
+    CoreResult, DebounceMs, DeviceId, DeviceInfo, DksBinding, DksStageAction, DksTriggerDirection,
+    DpiStage, DpiValue, HallEffectCapabilities, HallEffectSnapshot, KeyCode, KeyHallEffectConfig,
+    KeyIndex, KeyTravelSample, KeyboardConfigCapabilities, KeyboardConfigSnapshot,
+    KeymapCapabilities, KeymapSnapshot, LiftOffDistance, MacroActionKind, MacroCapabilities,
+    MacroSlot, MacroStep, MouseButton, PointerCapabilities, PointerSnapshot, PollingRateHz,
+    ProfileCapabilities, ProfileInfo, ProfileMode, ProfileSlot, ProfileSnapshot, RapidSwitchPair,
+    RapidTriggerConfig, RgbCapabilities, RgbColor, RgbEffect, RgbEffectKind, RgbSnapshot,
+    RgbZoneId, RgbZoneInfo, RgbZoneState, SocdMode, SocdPair, TravelHundredthsMm, VendorKind,
 };
 use agnoperiph_driver_atk::protocol as atk;
+use agnoperiph_driver_compx::{buttons, protocol as compx};
 use agnoperiph_driver_lamzu::atlantis::{self, AtlantisRateFamily, Command as LamzuCommand};
 use agnoperiph_driver_lamzu::crystall;
 use agnoperiph_transport::{
@@ -28,9 +29,9 @@ use agnoperiph_transport::{
 };
 
 use super::{
-    ActuationTarget, ApplyError, DeviceSnapshot, HallEffectState, KeyboardConfigState, KeymapState,
-    MacroState, PeripheralService, PointerChange, PointerState, ProfileState, RgbState,
-    SequencedSink, SettingChange, UnavailableDevice, apply_change_to_snapshot, lock,
+    ActuationTarget, ApplyError, ButtonState, DeviceSnapshot, HallEffectState, KeyboardConfigState,
+    KeymapState, MacroState, PeripheralService, PointerChange, PointerState, ProfileState,
+    RgbState, SequencedSink, SettingChange, UnavailableDevice, apply_change_to_snapshot, lock,
     validate_change,
 };
 
@@ -45,6 +46,7 @@ enum MockCodec {
     AtkRs7,
     Razer(brands::RazerProductProfile),
     Pulsar,
+    Hitscan,
     Via { cols: u8 },
     Wooting(brands::WootingProductProfile),
 }
@@ -56,6 +58,7 @@ impl MockCodec {
             Self::AtkRs7 => atk::atk_rs7_validator(),
             Self::Razer(_) => brands::razer_validator(),
             Self::Pulsar => brands::pulsar_validator(),
+            Self::Hitscan => brands::xvi_validator(),
             Self::Via { .. } => brands::via_validator(),
             Self::Wooting(_) => brands::wooting_validator(),
         }
@@ -64,7 +67,7 @@ impl MockCodec {
     /// HID report type the matching driver writes with.
     const fn report_kind(self) -> ReportKind {
         match self {
-            Self::Razer(_) | Self::Wooting(_) => ReportKind::Feature,
+            Self::Razer(_) | Self::Wooting(_) | Self::Hitscan => ReportKind::Feature,
             Self::LamzuAtlantis(_) | Self::AtkRs7 | Self::Pulsar | Self::Via { .. } => {
                 ReportKind::Output
             }
@@ -88,6 +91,7 @@ impl MockCodec {
             }
             Self::Razer(profile) => brands::encode_razer(profile, change, current),
             Self::Pulsar => brands::encode_pulsar(change),
+            Self::Hitscan => brands::encode_hitscan(change),
             Self::Via { cols } => brands::encode_via(cols, change, current),
             Self::Wooting(profile) => brands::encode_wooting(profile, change),
         }
@@ -219,6 +223,17 @@ fn encode_lamzu(
         }
         SettingChange::Pointer(PointerChange::RippleControl(enabled)) => {
             vec![lamzu_flash_u8(flash::RIPPLE_CONTROL, u8::from(*enabled))?]
+        }
+        SettingChange::Pointer(PointerChange::SleepTimeout(seconds)) => {
+            let units = u8::try_from(seconds / compx::SLEEP_UNIT_S).unwrap_or(u8::MAX);
+            vec![lamzu_flash_u8(flash::SLEEP, units)?]
+        }
+        SettingChange::Button(binding) => {
+            let record = buttons::encode_record(binding.action)?;
+            vec![lamzu_write(
+                buttons::record_address(binding.button),
+                &record,
+            )?]
         }
         SettingChange::Profile(slot) => {
             let frame =
@@ -501,6 +516,7 @@ impl MockDevice {
             }
             MockCodec::Razer(profile) => brands::razer_status_query(profile)?,
             MockCodec::Pulsar => brands::pulsar_status_query(self.stored.battery)?,
+            MockCodec::Hitscan => brands::hitscan_status_query(self.stored.battery)?,
             MockCodec::Via { .. } => brands::via_status_query(),
             MockCodec::Wooting(_) => brands::wooting_status_query(),
         };
@@ -602,6 +618,22 @@ impl MockPeripheralService {
                     .devices
                     .push(MockDevice::new(descriptor, codec, snapshot, &service.sink));
             }
+        }
+        service
+    }
+
+    /// Creates the representative pair plus a Hitscan mouse, which has no onboard profiles and
+    /// lets its buttons send keyboard keys.
+    pub fn with_preset_mouse() -> Self {
+        let service = Self::new();
+        {
+            let (descriptor, codec, snapshot) = brands::hitscan_fixture();
+            lock(&service.state).devices.push(MockDevice::new(
+                descriptor,
+                codec,
+                snapshot,
+                &service.sink,
+            ));
         }
         service
     }
@@ -940,14 +972,19 @@ impl PeripheralService for MockPeripheralService {
         self.sync_hardware_state(device)?;
         Ok(lock(&self.state)
             .devices
-            .iter()
+            .iter_mut()
             .find(|d| {
                 d.presented.info.id == *device
                     && !d.presented.is_preview
                     && !d.is_held
                     && d.load_failure.is_none()
             })
-            .map(|d| d.presented.clone()))
+            .map(|d| {
+                if d.presented.has_software_presets() {
+                    d.presented.pointer.clone_from(&d.stored.pointer);
+                }
+                d.presented.clone()
+            }))
     }
 }
 
@@ -1013,7 +1050,8 @@ fn lamzu_atlantis_snapshot() -> DeviceSnapshot {
     .with_debounce_range_ms(0, flash::MAX_DEBOUNCE_MS)
     .with_motion_sync(true)
     .with_angle_snapping(true)
-    .with_ripple_control(true);
+    .with_ripple_control(true)
+    .with_sleep_options_s(compx::sleep_options_s(compx::SLEEP_UNITS_LAMZU));
 
     let stages = [
         (400, RgbColor::new(255, 0, 0)),
@@ -1031,7 +1069,8 @@ fn lamzu_atlantis_snapshot() -> DeviceSnapshot {
         .with_debounce_ms(DebounceMs::new(2))
         .with_motion_sync(false)
         .with_angle_snapping(false)
-        .with_ripple_control(false);
+        .with_ripple_control(false)
+        .with_sleep_timeout_s(60);
 
     let profiles = ProfileSnapshot::new(
         ProfileSlot::new(0),
@@ -1047,11 +1086,13 @@ fn lamzu_atlantis_snapshot() -> DeviceSnapshot {
             .with_pointer(true)
             .with_battery(true)
             .with_profiles(true)
-            .with_macros(true),
+            .with_macros(true)
+            .with_buttons(true),
         pointer: Some(PointerState {
             capabilities,
             snapshot: pointer,
         }),
+        buttons: Some(lamzu_buttons()),
         hall_effect: None,
         rgb: None,
         battery: Some(BatteryStatus::new(
@@ -1071,6 +1112,27 @@ fn lamzu_atlantis_snapshot() -> DeviceSnapshot {
         is_preview: false,
         is_loading: false,
         is_unconfirmed: false,
+    }
+}
+
+/// The main buttons at their defaults. The others trigger the macros of [`lamzu_macros`].
+fn lamzu_buttons() -> ButtonState {
+    let bindings = buttons::SIX_BUTTONS
+        .iter()
+        .map(|&button| {
+            let action = match button {
+                ButtonId::Back | ButtonId::Forward | ButtonId::Dpi => ButtonAction::Other,
+                _ => button.default_action(),
+            };
+            ButtonBinding::new(button, action)
+        })
+        .collect();
+    ButtonState {
+        capabilities: ButtonCapabilities::new(
+            buttons::SIX_BUTTONS.to_vec(),
+            ButtonAction::BASIC.to_vec(),
+        ),
+        snapshot: ButtonSnapshot::new(bindings),
     }
 }
 
@@ -1155,6 +1217,7 @@ fn atk_rs7_snapshot() -> DeviceSnapshot {
             .with_macros(true)
             .with_keyboard_config(true),
         pointer: None,
+        buttons: None,
         hall_effect: Some(HallEffectState {
             capabilities,
             snapshot: atk_rs7_hall_effect(),

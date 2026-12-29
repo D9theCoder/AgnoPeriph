@@ -26,6 +26,7 @@ pub mod status {
 pub mod page {
     pub const DEVICE: u8 = 0x00;
     pub const PROFILE: u8 = 0x01;
+    pub const BUTTONS: u8 = 0x03;
 }
 
 /// Write commands. The matching read command has the top bit set.
@@ -35,7 +36,9 @@ pub mod cmd {
     pub const FIRMWARE: u8 = 0x81;
     pub const BATTERY: u8 = 0x83;
     pub const ACTIVE_PROFILE: u8 = 0x85;
-    /// On [`super::page::DEVICE`]; the other settings live on [`super::page::PROFILE`].
+    /// [`SLEEP`] and [`DEBOUNCE`] are on [`super::page::DEVICE`], [`BUTTON`] is on
+    /// [`super::page::BUTTONS`], and the other settings are on [`super::page::PROFILE`].
+    pub const SLEEP: u8 = 0x07;
     pub const DEBOUNCE: u8 = 0x08;
 
     pub const POLLING_RATE: u8 = 0x00;
@@ -45,6 +48,9 @@ pub mod cmd {
     pub const LIFT_OFF: u8 = 0x08;
     pub const MOTION_SYNC: u8 = 0x09;
     pub const RIPPLE_CONTROL: u8 = 0x0A;
+    pub const ANGLE_TUNING: u8 = 0x14;
+
+    pub const BUTTON: u8 = 0x00;
 }
 
 /// Commands of the older G-Wolves frame `[0, length, cmd, is_wireless, data…]`.
@@ -58,6 +64,7 @@ pub mod short_cmd {
 }
 
 const PAGE_WRITES: &[(u8, u8)] = &[
+    (page::DEVICE, cmd::SLEEP),
     (page::DEVICE, cmd::DEBOUNCE),
     (page::PROFILE, cmd::POLLING_RATE),
     (page::PROFILE, cmd::DPI_STAGES),
@@ -66,7 +73,26 @@ const PAGE_WRITES: &[(u8, u8)] = &[
     (page::PROFILE, cmd::LIFT_OFF),
     (page::PROFILE, cmd::MOTION_SYNC),
     (page::PROFILE, cmd::RIPPLE_CONTROL),
+    (page::PROFILE, cmd::ANGLE_TUNING),
+    (page::BUTTONS, cmd::BUTTON),
 ];
+
+pub const MAX_ANGLE_DEG: i8 = 30;
+/// Stored value for "never sleep". The firmware also uses `0` and `0xFF00` for it.
+const SLEEP_NEVER: u16 = 0xFFFF;
+
+/// Arguments that write the sleep timer. `0` seconds means never.
+pub const fn encode_sleep(profile: u8, seconds: u16) -> [u8; 3] {
+    let stored = if seconds == 0 { SLEEP_NEVER } else { seconds };
+    let [high, low] = stored.to_be_bytes();
+    [profile, high, low]
+}
+
+/// Decodes `[profile, seconds_hi, seconds_lo]`.
+pub fn decode_sleep(data: &[u8]) -> Option<u16> {
+    let seconds = u16::from_be_bytes([*data.get(1)?, *data.get(2)?]);
+    Some(if seconds >= 0xFF00 { 0 } else { seconds })
+}
 
 const SHORT_WRITES: &[u8] = &[
     short_cmd::POLLING_RATE,

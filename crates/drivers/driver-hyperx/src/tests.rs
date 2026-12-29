@@ -95,7 +95,9 @@ fn every_catalogued_mouse_keeps_what_the_driver_writes() {
             assert_eq!(device.info().firmware_version.as_deref(), Some("0.1.2.3"));
             assert_eq!(device.read_battery().unwrap().percentage, Some(58));
             check_pointer_round_trip(&mut device);
-            // The angle setting is not shown, so a sensor write has to carry it along.
+            // The other sensor writes carry the angle along.
+            device.set_angle_tuning(-5).unwrap();
+            device.set_angle_snapping(true).unwrap();
             assert_eq!(
                 device.transport().inner().firmware().sensor[1..3],
                 [0xFB, 1]

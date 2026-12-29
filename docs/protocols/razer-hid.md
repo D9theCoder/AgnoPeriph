@@ -66,6 +66,7 @@ crc = packet[2] ^ packet[3] ^ ... ^ packet[87]
 | `0x00` | `0x82` | `0x16` | `[]` | NUL-terminated ASCII serial string |
 | `0x07` | `0x80` | `0x02` | `[]` | `[0x00, raw_0_255]` → `round(raw * 100 / 255)` % |
 | `0x07` | `0x84` | `0x02` | `[]` | `[0x00, charging]` (`1` = Charging, `0` = Discharging) |
+| `0x07` | `0x83` | `0x02` | `[]` | `[seconds_hi, seconds_lo]`, the sleep timer (wireless models) |
 | `0x04` | `0x85` | `0x07` | `[storage]` | `[storage, x_hi, x_lo, y_hi, y_lo, 0, 0]` |
 | `0x04` | `0x86` | `0x26` | `[storage]` | `[storage, active_1based, count, 5 × (idx, x_hi, x_lo, y_hi, y_lo, 0, 0)]` |
 | `0x00` | `0x85` | `0x01` | `[]` | `[divisor]` → `1000 / divisor` Hz |
@@ -83,6 +84,7 @@ crc = packet[2] ^ packet[3] ^ ... ^ packet[87]
 | `0x00` | `0x05` | `0x01` | `[1000 / hz]` | Sets legacy polling rate (125/500/1000 Hz) |
 | `0x00` | `0x40` | `0x02` | `[selector, 8000 / hz]` | Sets extended polling rate (`selector=0x00`, optional commit `0x01`) |
 | `0x0B` | `0x0B` | `0x04` | `[0x00, 0x04, 0x01, level]` | Sets symmetric tracking distance (`0`=Low, `1`=Medium, `2`=High) |
+| `0x07` | `0x03` | `0x02` | `[seconds_hi, seconds_lo]` | Sets the sleep timer, 60 to 900 s. The mouse cannot switch it off |
 | `0x03` | `0x0A` | `1..=8` | `[effect, ...]` | Sets Standard Matrix lighting effect (`0`=Off, `1`=Wave, `2`=Reactive, `3`=Breathing, `4`=Spectrum, `6`=Static) |
 | `0x03` | `0x03` | `0x03` | `[0x01, 0x05, val]` | Sets Standard Matrix brightness (`0..=255`) |
 | `0x0F` | `0x02` | `6..=12` | `[0x01, led, effect, ...]` | Sets Extended Matrix lighting (`led`: `0x00`=All, `0x01`=Scroll, `0x04`=Logo) |
@@ -96,3 +98,4 @@ Same 90-byte frame and transaction ID `0x1F`. The DPI stage read declares 80 arg
 - `OpenMouse-Project/mouse-protocol` (`src/razer/v4.ts`): Viper V4 Pro frames.
 - `OpenMouse-Project/mouse-protocol`: `src/razer/codec.ts`, `src/razer/devices.ts`, `src/drivers/razer/hid.ts` (hardware-verified on Viper V3 Pro `0x00C0`/`0x00C1`, Viper V2 Pro `0x00A5`/`0x00A6`, DeathAdder V3 Pro `0x00B6`/`0x00B7`, Viper V3 HyperSpeed `0x00B8`, Naga V2 Pro `0x00A7`/`0x00A8`, Diamondback Chroma `0x004C`).
 - `openrazer/openrazer`: `driver/razercommon.h`, `driver/razermouse_driver.c`.
+- Sleep timer, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/razer/codec.ts` (`sleepTimeout`, `decodeSleepTimeout`), `src/drivers/razer/hid.ts`.

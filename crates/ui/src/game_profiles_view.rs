@@ -488,7 +488,7 @@ impl AgnoPeriphApp {
                 .map(|slot| (slot, self.config.preset_name(id, ProfileSlot::new(slot))))
                 .collect();
         }
-        let count = if device.capabilities.has_hall_effect() {
+        let count = if device.has_software_presets() {
             self.config
                 .software_profiles
                 .get(id.as_str())

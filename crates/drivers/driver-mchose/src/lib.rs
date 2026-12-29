@@ -12,6 +12,7 @@ pub mod protocol_v2;
 pub mod protocol_v3;
 
 mod a5_ops;
+mod buttons;
 mod v2_ops;
 mod v3_ops;
 
@@ -20,8 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs,
-    DeviceId, DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, ConnectionKind, CoreError, CoreResult, DebounceMs, DeviceId,
+    DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
     PointerCapabilities, PointerDevice, PointerSnapshot, PollingRateHz, ProfileCapabilities,
     ProfileManager, ProfileSlot, ProfileSnapshot, VendorKind,
 };
@@ -35,6 +37,10 @@ use crate::protocol_v3 as v3;
 pub const MAGDOCK_PID: u16 = 0x1012;
 
 pub const DRIVER_ID: &str = "mchose-hid";
+
+/// Sleep timers that M HUB offers, in seconds (`0` = never). The firmware stores whole minutes.
+const SLEEP_OPTIONS_S: &[u16] = &[0, 60, 120, 180, 300, 600, 1800];
+const MAX_ANGLE_DEG: i8 = 30;
 
 #[cfg(not(test))]
 pub(crate) const fn delay_ms(ms: u64) -> Duration {
@@ -364,7 +370,8 @@ impl<T: HidTransport> MchoseDevice<T> {
         self.capabilities = Capabilities::empty()
             .with_pointer(true)
             .with_battery(true)
-            .with_profiles(profile_count > 0);
+            .with_profiles(profile_count > 0)
+            .with_buttons(!matches!(self.model, Model::A5 { .. }));
     }
 
     /// `true` when a receiver was opened while its mouse was asleep and the model (or V3
@@ -432,6 +439,8 @@ impl<T: HidTransport> MchoseDevice<T> {
                 .with_motion_sync(true)
                 .with_angle_snapping(true)
                 .with_ripple_control(true)
+                .with_sleep_options_s(SLEEP_OPTIONS_S.to_vec())
+                .with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG)
             }
             Model::V3 { product, wired } => {
                 let dpi_max = product.map_or(26_000, |p| p.dpi_max);
@@ -459,6 +468,8 @@ impl<T: HidTransport> MchoseDevice<T> {
                 .with_motion_sync(true)
                 .with_angle_snapping(true)
                 .with_ripple_control(true)
+                .with_sleep_options_s(SLEEP_OPTIONS_S.to_vec())
+                .with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG)
             }
             Model::A5 { wired } => PointerCapabilities::new(
                 a5::DPI_MIN,
@@ -589,6 +600,47 @@ impl<T: HidTransport> Peripheral for MchoseDevice<T> {
             None
         }
     }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        self.capabilities
+            .has_buttons()
+            .then_some(self as &dyn ButtonController)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
+        self.capabilities
+            .has_buttons()
+            .then_some(self as &mut dyn ButtonController)
+    }
+}
+
+impl<T: HidTransport> ButtonController for MchoseDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        buttons::capabilities()
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        match self.model {
+            Model::V2 { .. } => self.v2_read_buttons(),
+            Model::V3 { .. } => self.v3_read_buttons(),
+            Model::A5 { .. } => Err(CoreError::UnsupportedCapability("mouse_buttons")),
+        }
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let capabilities = self.button_capabilities();
+        capabilities.validate(button, action)?;
+        let current = self.read_buttons()?;
+        if current.action(button) == Some(action) {
+            return Ok(());
+        }
+        capabilities.validate_change(&current, button, action)?;
+        match self.model {
+            Model::V2 { .. } => self.v2_set_button(button, action),
+            Model::V3 { .. } => self.v3_set_button(button, action),
+            Model::A5 { .. } => Err(CoreError::UnsupportedCapability("mouse_buttons")),
+        }
+    }
 }
 
 impl<T: HidTransport> BatteryMonitor for MchoseDevice<T> {
@@ -676,6 +728,25 @@ impl<T: HidTransport> PointerDevice for MchoseDevice<T> {
     fn set_ripple_control(&mut self, enabled: bool) -> CoreResult<()> {
         self.set_toggle(Toggle::RippleControl, enabled)
     }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let minutes = u8::try_from(seconds / 60).unwrap_or(u8::MAX);
+        match self.model {
+            Model::V2 { .. } => self.v2_set_sleep(minutes),
+            Model::V3 { .. } => self.v3_set_sleep(minutes),
+            Model::A5 { .. } => Err(CoreError::UnsupportedCapability("sleep_timeout")),
+        }
+    }
+
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        self.pointer_caps.validate_angle_tuning(degrees)?;
+        match self.model {
+            Model::V2 { .. } => self.v2_set_angle(degrees),
+            Model::V3 { .. } => self.v3_set_angle(degrees),
+            Model::A5 { .. } => Err(CoreError::UnsupportedCapability("angle_tuning")),
+        }
+    }
 }
 
 /// Sensor processing toggle shared by all three protocol families.
@@ -719,5 +790,7 @@ impl<T: HidTransport> ProfileManager for MchoseDevice<T> {
     }
 }
 
+#[cfg(test)]
+mod simulator_tests;
 #[cfg(test)]
 mod tests;

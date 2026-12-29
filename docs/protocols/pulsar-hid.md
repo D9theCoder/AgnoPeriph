@@ -77,8 +77,10 @@ Each DPI stage occupies 4 bytes `[low, low, flags, csum]` at `12 + stage * 4`:
 | `12 + i*4` | `3 + 1` | DPI Stage `i` (`0..8`) | Pulsar `dpiEx` 4-byte record |
 | `169` | `1 + 1` | Debounce (ms) | `0..=15` |
 | `171` | `1 + 1` | Motion Sync | `0` = off, `1` = on |
+| `173` / `183` | `1 + 1` each | Sleep timer / performance time | Steps of 10 s: `1`, `3`, `6`, `12`, `30`, `60`, `180`. Both get the same value |
 | `175` | `1 + 1` | Angle Snapping | `0` = off, `1` = on |
 | `177` | `1 + 1` | Ripple Control | `0` = off, `1` = on |
+| `96` | `3 + 1` per button | Button table | Records in `compx-report8.md` section 5, slots 0 to 5 |
 
 ### XS-1 Commands (`crates/drivers/driver-pulsar/src/xs1.rs`)
 
@@ -96,3 +98,4 @@ Command bytes start at packet byte 1. The mouse does not acknowledge a write, so
 
 ## 5. Evidence Sources
 - `OpenMouse-Project/mouse-protocol` (`src/pulsar/index.ts`, `src/drivers/pulsar/pulsar-hid.ts`): Hardware-verified on Pulsar X2 CrazyLight (`VID 0x3710`, `CID 0x57`, `MID 0x04`) against `bbb.pulsar.gg`.
+- Sleep timer and buttons, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/drivers/pulsar/pulsar-hid.ts`. Checked against a simulated device only.

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod buttons;
 pub mod catalog;
 pub mod protocol;
 #[cfg(test)]
@@ -13,20 +14,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryMonitor, BatteryStatus, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId,
-    DeviceInfo, DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral,
-    PointerCapabilities, PointerDevice, PointerSnapshot, PollingRateHz, VendorKind,
+    BatteryMonitor, BatteryStatus, ButtonAction, ButtonCapabilities, ButtonController, ButtonId,
+    ButtonSnapshot, Capabilities, CoreError, CoreResult, DebounceMs, DeviceId, DeviceInfo,
+    DeviceMatchRule, DpiStage, DriverDescriptor, LiftOffDistance, Peripheral, PointerCapabilities,
+    PointerDevice, PointerSnapshot, PollingRateHz, VendorKind,
 };
 use agnoperiph_transport::{GuardedTransport, HidTransport, PacketSink, ReadMatch};
 
+use crate::buttons::{KeyTable, RECORD_LEN};
 use crate::catalog::{
     ARESON_VID, CompxInterface, CompxModel, INTERFACES, Identity, lookup_interface,
     model_for_identity,
 };
 use crate::protocol::{
-    MAX_PAYLOAD, PACKET_LEN, Reply, command, decode_battery, decode_dpi_stage, decode_firmware,
-    decode_polling_rate, decode_reply, encode_dpi_stage, encode_frame, encode_polling_rate, flash,
-    is_checksum_valid, seal_field, supported_rates, validator,
+    MAX_ANGLE_DEG, MAX_PAYLOAD, PACKET_LEN, Reply, SLEEP_UNIT_S, command, decode_battery,
+    decode_dpi_stage, decode_firmware, decode_polling_rate, decode_reply, encode_dpi_stage,
+    encode_frame, encode_polling_rate, flash, is_checksum_valid, seal_field, sleep_options_s,
+    supported_rates, validator,
 };
 
 pub const DRIVER_ID: &str = "compx-report8";
@@ -366,12 +370,22 @@ impl<T: HidTransport> CompxDevice<T> {
         if let Ok(raw) = self.read_scalar(flash::RIPPLE_CONTROL) {
             state = state.with_ripple_control(raw != 0);
         }
+        if let Some(sleep) = self.model.sleep
+            && let Ok(units) = self.read_scalar(sleep.addresses[0])
+        {
+            state = state.with_sleep_timeout_s(u16::from(units) * SLEEP_UNIT_S);
+        }
+        if self.model.has_angle_tuning
+            && let Ok(raw) = self.read_scalar(flash::ANGLE_TUNING)
+        {
+            state = state.with_angle_tuning_deg(i8::from_le_bytes([raw]));
+        }
         Ok(state)
     }
 }
 
 fn pointer_capabilities(model: &CompxModel, max_hz: u16) -> PointerCapabilities {
-    PointerCapabilities::new(
+    let capabilities = PointerCapabilities::new(
         model.dpi_min,
         model.dpi_max,
         model.dpi_step,
@@ -384,6 +398,16 @@ fn pointer_capabilities(model: &CompxModel, max_hz: u16) -> PointerCapabilities 
     .with_motion_sync(true)
     .with_angle_snapping(true)
     .with_ripple_control(true)
+    .with_sleep_options_s(
+        model
+            .sleep
+            .map_or_default(|sleep| sleep_options_s(sleep.units)),
+    );
+    if model.has_angle_tuning {
+        capabilities.with_angle_tuning_range(-MAX_ANGLE_DEG, MAX_ANGLE_DEG)
+    } else {
+        capabilities
+    }
 }
 
 impl<T: HidTransport> Peripheral for CompxDevice<T> {
@@ -392,7 +416,10 @@ impl<T: HidTransport> Peripheral for CompxDevice<T> {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::empty().with_pointer(true).with_battery(true)
+        Capabilities::empty()
+            .with_pointer(true)
+            .with_battery(true)
+            .with_buttons(!self.model.buttons.is_empty())
     }
 
     fn refresh(&mut self) -> CoreResult<()> {
@@ -417,6 +444,52 @@ impl<T: HidTransport> Peripheral for CompxDevice<T> {
 
     fn as_battery_mut(&mut self) -> Option<&mut dyn BatteryMonitor> {
         Some(self)
+    }
+
+    fn as_buttons(&self) -> Option<&dyn ButtonController> {
+        self.capabilities()
+            .has_buttons()
+            .then_some(self as &dyn ButtonController)
+    }
+
+    fn as_buttons_mut(&mut self) -> Option<&mut dyn ButtonController> {
+        self.capabilities()
+            .has_buttons()
+            .then_some(self as &mut dyn ButtonController)
+    }
+}
+
+impl<T: HidTransport> KeyTable for CompxDevice<T> {
+    fn read_record(&mut self, address: u16) -> CoreResult<Vec<u8>> {
+        self.read_flash(address, 4)
+    }
+
+    fn write_record(&mut self, address: u16, record: &[u8; RECORD_LEN]) -> CoreResult<()> {
+        self.write_flash(address, record)
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.transport.is_dry_run()
+    }
+}
+
+impl<T: HidTransport> ButtonController for CompxDevice<T> {
+    fn button_capabilities(&self) -> ButtonCapabilities {
+        let mut actions = ButtonAction::BASIC.to_vec();
+        if self.model.has_tilt_actions {
+            actions.extend([ButtonAction::ScrollLeft, ButtonAction::ScrollRight]);
+        }
+        ButtonCapabilities::new(self.model.buttons.to_vec(), actions)
+    }
+
+    fn read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let capabilities = self.button_capabilities();
+        self.with_host_control(|this| buttons::read_buttons(this, &capabilities))
+    }
+
+    fn set_button(&mut self, button: ButtonId, action: ButtonAction) -> CoreResult<()> {
+        let capabilities = self.button_capabilities();
+        self.with_host_control(|this| buttons::set_button(this, &capabilities, button, action))
     }
 }
 
@@ -499,5 +572,31 @@ impl<T: HidTransport> PointerDevice for CompxDevice<T> {
 
     fn set_ripple_control(&mut self, enabled: bool) -> CoreResult<()> {
         self.write_setting(flash::RIPPLE_CONTROL, u8::from(enabled))
+    }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        let sleep = self
+            .model
+            .sleep
+            .ok_or(CoreError::UnsupportedCapability("sleep_timeout"))?;
+        let units = u8::try_from(seconds / SLEEP_UNIT_S).unwrap_or(u8::MAX);
+        self.with_host_control(|this| {
+            for &address in sleep.addresses {
+                this.write_flash(address, &seal_field(&[units]))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn set_angle_tuning(&mut self, degrees: i8) -> CoreResult<()> {
+        self.pointer_caps.validate_angle_tuning(degrees)?;
+        self.with_host_control(|this| {
+            if this.read_scalar(flash::ANGLE_TUNING_ENABLED)? != 1 {
+                this.write_flash(flash::ANGLE_TUNING_ENABLED, &seal_field(&[1]))?;
+            }
+            let [raw] = degrees.to_le_bytes();
+            this.write_flash(flash::ANGLE_TUNING, &seal_field(&[raw]))
+        })
     }
 }

@@ -4,7 +4,8 @@
 //! `Peripheral` traits, so every mouse driver gets the same checks. They panic on a violation.
 
 use agnoperiph_core::{
-    CoreResult, DebounceMs, DpiStage, DpiValue, Peripheral, PointerDevice, PointerSnapshot,
+    ButtonAction, ButtonSnapshot, CoreResult, DebounceMs, DpiStage, DpiValue, Peripheral,
+    PointerDevice, PointerSnapshot,
 };
 
 fn pointer(device: &mut dyn Peripheral) -> &mut dyn PointerDevice {
@@ -83,7 +84,73 @@ pub fn check_pointer_round_trip(device: &mut dyn Peripheral) {
         }
     }
 
+    for &seconds in &caps.sleep_options_s {
+        pointer(device)
+            .set_sleep_timeout(seconds)
+            .unwrap_or_else(|err| panic!("advertised sleep {seconds} s was refused: {err}"));
+        expected.sleep_timeout_s = Some(seconds);
+        assert_eq!(read(device), expected, "after setting sleep {seconds} s");
+    }
+
+    if let Some((min, max)) = caps.angle_tuning_range {
+        for degrees in (min..=max).chain([0]) {
+            pointer(device)
+                .set_angle_tuning(degrees)
+                .unwrap_or_else(|err| panic!("advertised angle {degrees} was refused: {err}"));
+            expected.angle_tuning_deg = Some(degrees);
+            assert_eq!(read(device), expected, "after setting angle {degrees}");
+        }
+    }
+
     check_dpi(device, expected);
+}
+
+/// Assigns every advertised action to every button and checks that only that button changed.
+pub fn check_button_round_trip(device: &mut dyn Peripheral) {
+    fn read(device: &mut dyn Peripheral) -> ButtonSnapshot {
+        device
+            .as_buttons_mut()
+            .expect("the driver must expose its buttons")
+            .read_buttons()
+            .expect("the button table must be readable")
+    }
+    let caps = device
+        .as_buttons()
+        .expect("the driver must expose its buttons")
+        .button_capabilities();
+    let original = read(device);
+    let listed: Vec<_> = original.bindings.iter().map(|b| b.button).collect();
+    assert_eq!(listed, caps.buttons, "the table must list each button once");
+
+    let mut actions = caps.actions.clone();
+    if caps.supports_keys {
+        actions.extend(
+            [(0, 0x04), (0x01, 0x06), (0x05, 0x4C)]
+                .map(|(modifiers, usage)| ButtonAction::Key { modifiers, usage }),
+        );
+    }
+    for &button in &caps.buttons {
+        for &action in &actions {
+            let mut expected = read(device);
+            let is_valid = caps.validate_change(&expected, button, action).is_ok();
+            let result = device
+                .as_buttons_mut()
+                .expect("the driver must expose its buttons")
+                .set_button(button, action);
+            assert_eq!(result.is_ok(), is_valid, "{button} to {action}: {result:?}");
+            if is_valid {
+                expected.set(button, action);
+            }
+            assert_eq!(read(device), expected, "after setting {button} to {action}");
+        }
+        let restore = original.action(button).expect("the button was listed");
+        device
+            .as_buttons_mut()
+            .expect("the driver must expose its buttons")
+            .set_button(button, restore)
+            .expect("the original action must be accepted");
+    }
+    assert_eq!(read(device), original);
 }
 
 fn check_dpi(device: &mut dyn Peripheral, mut expected: PointerSnapshot) {
@@ -151,6 +218,14 @@ fn check_dpi(device: &mut dyn Peripheral, mut expected: PointerSnapshot) {
 /// Calls every setter once. Use on a `--dry-run` device, then check that nothing was sent.
 pub fn call_every_setter(device: &mut dyn Peripheral, state: &PointerSnapshot) -> CoreResult<()> {
     let caps = pointer(device).pointer_capabilities();
+    if let Some(buttons) = device.as_buttons_mut() {
+        let last = *buttons
+            .button_capabilities()
+            .buttons
+            .last()
+            .expect("a remappable mouse lists its buttons");
+        buttons.set_button(last, ButtonAction::DpiUp)?;
+    }
     let device = pointer(device);
     device.set_dpi_stages(&state.dpi_stages, state.active_dpi_stage)?;
     device.set_active_dpi_stage(state.active_dpi_stage)?;
@@ -171,6 +246,12 @@ pub fn call_every_setter(device: &mut dyn Peripheral, state: &PointerSnapshot) -
     }
     if caps.supports_ripple_control {
         device.set_ripple_control(true)?;
+    }
+    if let Some(&seconds) = caps.sleep_options_s.last() {
+        device.set_sleep_timeout(seconds)?;
+    }
+    if let Some((_, max)) = caps.angle_tuning_range {
+        device.set_angle_tuning(max)?;
     }
     Ok(())
 }

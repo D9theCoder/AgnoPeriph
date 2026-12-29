@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use agnoperiph_transport::conformance::{call_every_setter, check_pointer_round_trip};
+use agnoperiph_transport::conformance::{
+    call_every_setter, check_button_round_trip, check_pointer_round_trip,
+};
 use agnoperiph_transport::{
     HidDeviceDescriptor, PacketValidator, ReportKind, VirtualFirmware, VirtualHidDevice,
     VirtualReply,
@@ -15,6 +17,8 @@ struct XviFirmware {
     target: u8,
     paged: BTreeMap<(u8, u8), Vec<u8>>,
     short: BTreeMap<u8, Vec<u8>>,
+    /// `[function, length, data…]` of each button id.
+    buttons: BTreeMap<u8, Vec<u8>>,
     is_asleep: bool,
     /// Status bytes sent before each real answer.
     preamble: Vec<u8>,
@@ -48,15 +52,45 @@ impl XviFirmware {
             paged.insert((1, 0x08), vec![1, lod]);
             paged.insert((1, 0x09), vec![1, 0]);
             paged.insert((1, 0x0A), vec![1, 0]);
+            paged.insert((0, 0x07), vec![1, 0x01, 0x2C]);
+            paged.insert((1, 0x14), vec![1, 0]);
         }
+        let buttons = BTreeMap::from([
+            (1, vec![1, 1, 1]),
+            (2, vec![1, 1, 2]),
+            (3, vec![1, 1, 3]),
+            (4, vec![1, 1, 4]),
+            (5, vec![1, 1, 5]),
+            (0x14, vec![7, 1, 6]),
+        ]);
         Self {
             dialect: product.dialect,
             target: product.target,
             paged,
             short,
+            buttons,
             is_asleep: false,
             preamble: Vec::new(),
         }
+    }
+
+    fn answer_button(&mut self, command: u8, args: &[u8], len: usize) -> (u8, usize, Vec<u8>) {
+        let [profile, id, 0] = args[..3] else {
+            panic!("the third button argument must be zero");
+        };
+        match command {
+            0x80 => assert_eq!((args[3], args[4], len), (0xFF, 10, 15)),
+            0x00 => {
+                let end = 5 + usize::from(args[4]);
+                assert_eq!(len, end, "the length byte must cover the record");
+                assert_ne!(id, 1, "these mice protect the left button");
+                self.buttons.insert(id, args[3..end].to_vec());
+            }
+            other => panic!("the driver sent button command 0x{other:02X}"),
+        }
+        let mut reply = vec![profile, id, 0];
+        reply.extend_from_slice(&self.buttons[&id]);
+        (status::OK, 6, reply)
     }
 
     fn answer(&mut self, request: &[u8]) -> (u8, usize, Vec<u8>) {
@@ -76,6 +110,9 @@ impl XviFirmware {
         }
         assert_eq!(request[2], self.target, "wrong target byte");
         let (page, command) = (request[4], request[5]);
+        if page == 3 {
+            return self.answer_button(command, &request[6..], usize::from(request[3]));
+        }
         let key = (page, command & 0x7F);
         let Some(stored) = self.paged.get_mut(&key) else {
             return (status::UNSUPPORTED, 6, Vec::new());
@@ -142,6 +179,43 @@ fn every_catalogued_mouse_keeps_what_the_driver_writes() {
         } else {
             check_pointer_round_trip(&mut device);
         }
+        if product.buttons().is_empty() {
+            assert!(device.as_buttons_mut().is_none());
+        } else {
+            check_button_round_trip(&mut device);
+        }
+    }
+}
+
+fn lunafury() -> XviProduct {
+    lookup_product(0x373E, 0x0054).unwrap()
+}
+
+#[test]
+fn a_macro_button_is_shown_but_never_overwritten() {
+    let mut mouse = virtual_mouse(&lunafury());
+    let binding = vec![0x10, 4, 0, 1, 0, 3];
+    mouse.firmware_mut().buttons.insert(4, binding.clone());
+    let mut device = XviDevice::open(mouse, false, None).unwrap();
+    let buttons = device.read_buttons().unwrap();
+    assert_eq!(buttons.action(ButtonId::Back), Some(ButtonAction::Other));
+    assert!(
+        device
+            .set_button(ButtonId::Back, ButtonAction::DpiUp)
+            .is_err()
+    );
+    assert_eq!(device.transport().inner().firmware().buttons[&4], binding);
+}
+
+#[test]
+fn never_sleeping_is_shown_as_zero_seconds() {
+    for stored in [[0xFF, 0xFF], [0xFF, 0x00], [0x00, 0x00]] {
+        let mut mouse = virtual_mouse(&lunafury());
+        let value = vec![1, stored[0], stored[1]];
+        mouse.firmware_mut().paged.insert((0, 0x07), value);
+        let mut device = XviDevice::open(mouse, false, None).unwrap();
+        let state = device.read_pointer_state().unwrap();
+        assert_eq!(state.sleep_timeout_s, Some(0));
     }
 }
 
@@ -198,7 +272,7 @@ fn dry_run_logs_writes_without_sending_them() {
 #[test]
 fn unknown_writes_are_blocked_before_the_wire() {
     // Profile reset, pairing and power commands exist on real mice but are not in the allow-list.
-    for (page, command) in [(0, 0x06), (0, 0x0B), (0, 0x12), (2, 0x04), (3, 0x00)] {
+    for (page, command) in [(0, 0x06), (0, 0x0B), (0, 0x12), (2, 0x04), (3, 0x01)] {
         let frame = encode_frame(2, 2, page, command, &[1]).unwrap();
         assert!(
             validator()

@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use agnoperiph_core::{
-    BatteryStatus, ChargingState, CoreError, CoreResult, DebounceMs, DpiStage, LiftOffDistance,
-    PointerSnapshot, ProfileInfo, ProfileMode, ProfileSlot, ProfileSnapshot,
+    BatteryStatus, ButtonAction, ButtonBinding, ButtonId, ButtonSnapshot, ChargingState, CoreError,
+    CoreResult, DebounceMs, DpiStage, LiftOffDistance, PointerSnapshot, ProfileInfo, ProfileMode,
+    ProfileSlot, ProfileSnapshot,
 };
 use agnoperiph_transport::HidTransport;
 
+use crate::buttons::{self, V2_ORDER};
 use crate::protocol_v2::{
     self as v2, Config, ConfigChanges, LinkByte, PerformanceChanges, command,
 };
@@ -18,6 +20,9 @@ use crate::{MchoseDevice, Model, Toggle, delay_ms, pause};
 const POLL_DELAY: Duration = delay_ms(90);
 const POLL_ATTEMPTS: usize = 20;
 const WRITE_SETTLE: Duration = delay_ms(400);
+/// The reference saw 400 ms fail on hardware.
+const SLEEP_SETTLE: Duration = delay_ms(1500);
+const BUTTON_SETTLE: Duration = delay_ms(600);
 const PROFILE_SETTLE: Duration = delay_ms(600);
 /// The performance command (`0x42`) is the slowest to apply and is re-sent if a read-back
 /// still shows the previous state.
@@ -205,7 +210,11 @@ impl<T: HidTransport> MchoseDevice<T> {
             .with_debounce_ms(DebounceMs::new(config.debounce_ms()))
             .with_motion_sync(config.motion_sync())
             .with_angle_snapping(config.angle_snapping())
-            .with_ripple_control(config.ripple_control());
+            .with_ripple_control(config.ripple_control())
+            .with_sleep_timeout_s(u16::from(config.sleep_minutes()) * 60);
+        if let Some(degrees) = config.angle_tuning() {
+            snapshot = snapshot.with_angle_tuning_deg(degrees);
+        }
         if let Some(product) = self.v2_product()
             && let Some(pos) = config.lod_index().checked_sub(product.lod_index_base)
             && let Some(tenths) = product.lods_tenths_mm.get(usize::from(pos))
@@ -323,6 +332,64 @@ impl<T: HidTransport> MchoseDevice<T> {
             Toggle::RippleControl => c.ripple_control() == enabled,
         };
         self.v2_write_performance(&tokens, &confirm, "sensor toggle")
+    }
+
+    pub(crate) fn v2_set_angle(&mut self, degrees: i8) -> CoreResult<()> {
+        let current_lod = self.v2_read_config()?.lod_index();
+        let changes = PerformanceChanges {
+            angle_tuning: Some(degrees),
+            ..PerformanceChanges::default()
+        };
+        let tokens = v2::encode_performance(current_lod, changes)?;
+        let confirm = move |c: &Config| c.angle_tuning() == Some(degrees);
+        self.v2_write_performance(&tokens, &confirm, "sensor angle")
+    }
+
+    pub(crate) fn v2_set_sleep(&mut self, minutes: u8) -> CoreResult<()> {
+        if !self.v2_write(&v2::encode_sleep(minutes), SLEEP_SETTLE)? {
+            return Ok(());
+        }
+        if self.v2_read_config()?.sleep_minutes() == minutes {
+            Ok(())
+        } else {
+            Err(Self::not_confirmed("sleep timer"))
+        }
+    }
+
+    pub(crate) fn v2_read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let config = self.v2_read_config()?;
+        let bindings = ButtonId::ALL[..V2_ORDER.len()]
+            .iter()
+            .map(|&button| {
+                let slot = V2_ORDER.iter().position(|known| *known == button);
+                let record = slot.and_then(|slot| config.button_record(slot));
+                let action = record.map_or(ButtonAction::Other, |r| buttons::decode_v2(button, r));
+                ButtonBinding::new(button, action)
+            })
+            .collect();
+        Ok(ButtonSnapshot::new(bindings))
+    }
+
+    pub(crate) fn v2_set_button(
+        &mut self,
+        button: ButtonId,
+        action: ButtonAction,
+    ) -> CoreResult<()> {
+        let slot = V2_ORDER
+            .iter()
+            .position(|known| *known == button)
+            .and_then(|slot| u8::try_from(slot).ok())
+            .ok_or(CoreError::UnsupportedCapability("mouse_button"))?;
+        let (kind, [a, b, c]) = buttons::encode_v2(action)?;
+        let tokens = [command::SET_BUTTON, slot, 0, kind, a, b, c];
+        if !self.v2_write(&tokens, BUTTON_SETTLE)? {
+            return Ok(());
+        }
+        if self.v2_read_buttons()?.action(button) == Some(action) {
+            Ok(())
+        } else {
+            Err(Self::not_confirmed("button"))
+        }
     }
 
     pub(crate) fn v2_read_battery(&mut self) -> CoreResult<BatteryStatus> {

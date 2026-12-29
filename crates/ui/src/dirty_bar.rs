@@ -282,7 +282,7 @@ impl AgnoPeriphApp {
 
     /// Reverts one pending change, as one undo step.
     pub fn revert_change(&mut self, id: ChangeId, cx: &mut Context<Self>) {
-        self.edit_draft(EditKey::Bulk, false, |draft, _| draft.revert(id), cx);
+        self.edit_draft(EditKey::Bulk, false, |draft, raw| draft.revert(id, raw), cx);
         if self.draft.is_empty() {
             self.is_changes_open = false;
         }
@@ -458,7 +458,7 @@ impl AgnoPeriphApp {
         let remaining = &steps[failed.min(steps.len())..];
         for id in &steps[..failed.min(steps.len())] {
             if !remaining.contains(id) {
-                draft.revert(*id);
+                draft.revert(*id, &raw);
             }
         }
         // Undo steps may refer to values that are now on the device.

@@ -36,9 +36,12 @@ Rates: `40`=125, `20`=250, `10`=500, `08`=1000 Hz.
 | `32 01` | `[01, 00]` (onboard slot) and the whole DPI table |
 | `36 01` | `[01, 00]` and the whole sensor block |
 
+The angle is signed, -30 to 30 degrees. It is in use only while `has_angle` is `1`, so the driver writes both bytes together and clears `has_angle` for 0 degrees.
+
 The driver reads the full block, changes one field and writes it back. `12 01` resets the mouse. The validator blocks it.
 
 ## 5. Evidence
 
 - `OpenMouse-Project/mouse-protocol` (commit `f9aa90b`): `src/hyperx/universal.ts`, `src/hyperx/index.ts`.
 - `PMarinov1994/ngenuity-linux-cli` (MIT) also supports the Haste 2 family. Its source was not compared line by line with this document.
+- Sensor angle, `OpenMouse-Project/mouse-protocol` (commit `ef29e64`): `src/hyperx/universal.ts` (`hyperxUniversalDecodeSensor`, `hyperxUniversalEncodeSensor`).

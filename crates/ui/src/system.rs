@@ -310,7 +310,7 @@ impl SystemIntegration for WindowsSystem {
                 .arg(url)
                 .spawn()
                 .map(|_| ())
-                .map_err(|err| format!("open the download page: {err}"))
+                .map_err(|err| format!("open the page: {err}"))
         }
         #[cfg(not(windows))]
         {

@@ -4,11 +4,13 @@
 use std::time::{Duration, Instant};
 
 use agnoperiph_core::{
-    BatteryStatus, ChargingState, CoreError, CoreResult, DebounceMs, DpiStage, LiftOffDistance,
-    PointerSnapshot, ProfileInfo, ProfileMode, ProfileSlot, ProfileSnapshot,
+    BatteryStatus, ButtonAction, ButtonBinding, ButtonId, ButtonSnapshot, ChargingState, CoreError,
+    CoreResult, DebounceMs, DpiStage, LiftOffDistance, PointerSnapshot, ProfileInfo, ProfileMode,
+    ProfileSlot, ProfileSnapshot,
 };
 use agnoperiph_transport::{HidTransport, TransportError};
 
+use crate::buttons::{self, V3_ORDER};
 use crate::protocol_v3::{self as v3, DpiTable, Settings, command};
 use crate::{MchoseDevice, Model, Toggle, delay_ms, pause};
 
@@ -240,7 +242,9 @@ impl<T: HidTransport> MchoseDevice<T> {
             .with_debounce_ms(DebounceMs::new(settings.left_debounce_ms))
             .with_motion_sync(settings.has_flag(v3::SENSOR_MOTION_SYNC))
             .with_angle_snapping(settings.has_flag(v3::SENSOR_ANGLE_SNAP))
-            .with_ripple_control(settings.has_flag(v3::SENSOR_RIPPLE));
+            .with_ripple_control(settings.has_flag(v3::SENSOR_RIPPLE))
+            .with_sleep_timeout_s(u16::from(settings.sleep_minutes) * 60)
+            .with_angle_tuning_deg(i8::from_le_bytes([settings.angle_tuning]));
         if let Some(index) = self.v3_read_lod_index(&settings)?
             && let Some(product) = self.v3_product()
             && let Some(tenths) = product.lods_tenths_mm.get(usize::from(index))
@@ -344,6 +348,74 @@ impl<T: HidTransport> MchoseDevice<T> {
             &|s| s.has_flag(mask) == enabled,
             "sensor toggle",
         )
+    }
+
+    pub(crate) fn v3_set_sleep(&mut self, minutes: u8) -> CoreResult<()> {
+        self.v3_update_settings(
+            &|s| {
+                s.sleep_minutes = minutes;
+                // The vendor tool sets this byte only for "never".
+                s.sleep_mode = u8::from(minutes == 0);
+                Ok(())
+            },
+            &|s| s.sleep_minutes == minutes,
+            "sleep timer",
+        )
+    }
+
+    pub(crate) fn v3_set_angle(&mut self, degrees: i8) -> CoreResult<()> {
+        let [raw] = degrees.to_le_bytes();
+        self.v3_update_settings(
+            &|s| {
+                s.angle_tuning = raw;
+                Ok(())
+            },
+            &|s| s.angle_tuning == raw,
+            "sensor angle",
+        )
+    }
+
+    /// Reads the raw button records of `profile`, in the order of [`V3_ORDER`].
+    fn v3_read_button_records(&mut self, profile: u8) -> CoreResult<Vec<Vec<u8>>> {
+        let count = u8::try_from(V3_ORDER.len()).unwrap_or(6);
+        buttons::split_v3(&self.v3_query(command::READ_BUTTONS, &[profile, 0, count])?)
+    }
+
+    pub(crate) fn v3_read_buttons(&mut self) -> CoreResult<ButtonSnapshot> {
+        let profile = self.v3_read_settings()?.profile_index;
+        let records = self.v3_read_button_records(profile)?;
+        let mut bindings: Vec<_> = V3_ORDER
+            .iter()
+            .zip(&records)
+            .map(|(&button, raw)| ButtonBinding::new(button, buttons::decode_v3(button, raw)))
+            .collect();
+        bindings.sort_by_key(|binding| binding.button);
+        Ok(ButtonSnapshot::new(bindings))
+    }
+
+    /// The firmware takes the whole table, so the other records go back exactly as they were read.
+    pub(crate) fn v3_set_button(
+        &mut self,
+        button: ButtonId,
+        action: ButtonAction,
+    ) -> CoreResult<()> {
+        let slot = V3_ORDER
+            .iter()
+            .position(|known| *known == button)
+            .ok_or(CoreError::UnsupportedCapability("mouse_button"))?;
+        let profile = self.v3_read_settings()?.profile_index;
+        let mut records = self.v3_read_button_records(profile)?;
+        records[slot] = buttons::encode_v3(action)?;
+        let mut data = vec![profile, 0, u8::try_from(records.len()).unwrap_or(6)];
+        data.extend(records.iter().flatten());
+        if !self.v3_write(command::WRITE_BUTTONS, &data)? {
+            return Ok(());
+        }
+        if self.v3_read_button_records(profile)? == records {
+            Ok(())
+        } else {
+            Err(Self::not_confirmed("button"))
+        }
     }
 
     pub(crate) fn v3_read_battery(&mut self) -> CoreResult<BatteryStatus> {

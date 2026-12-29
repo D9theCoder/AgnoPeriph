@@ -22,14 +22,14 @@ use crate::protocol::{
     RazerLightingFamily, RazerProductProfile, RazerReply, TX_1F, cmd_read_battery,
     cmd_read_charging, cmd_read_dpi, cmd_read_dpi_stages, cmd_read_dpi_stages_v4,
     cmd_read_extended_brightness, cmd_read_firmware, cmd_read_lift_off, cmd_read_polling_extended,
-    cmd_read_polling_legacy, cmd_read_serial, cmd_read_standard_brightness, cmd_set_dpi,
-    cmd_set_dpi_stages, cmd_set_dpi_stages_v4, cmd_set_extended_brightness,
-    cmd_set_extended_effect, cmd_set_polling_extended, cmd_set_polling_legacy,
+    cmd_read_polling_legacy, cmd_read_serial, cmd_read_sleep, cmd_read_standard_brightness,
+    cmd_set_dpi, cmd_set_dpi_stages, cmd_set_dpi_stages_v4, cmd_set_extended_brightness,
+    cmd_set_extended_effect, cmd_set_polling_extended, cmd_set_polling_legacy, cmd_set_sleep,
     cmd_set_standard_brightness, cmd_set_standard_effect, cmd_set_tracking_distance,
     decode_battery, decode_brightness_percent, decode_dpi_stages, decode_dpi_xy, decode_firmware,
     decode_lift_off, decode_polling_extended, decode_polling_legacy, decode_response,
-    decode_serial, default_static_color, encode_request, led, lookup_product, razer_validator,
-    supported_rates_for,
+    decode_serial, decode_sleep, default_static_color, encode_request, led, lookup_product,
+    razer_validator, sleep_options_s, supported_rates_for,
 };
 
 const MAX_EXCHANGE_ATTEMPTS: usize = 4;
@@ -124,6 +124,10 @@ impl<T: HidTransport> RazerDevice<T> {
                 LiftOffDistance::Medium,
                 LiftOffDistance::High,
             ]);
+        }
+
+        if profile.has_battery {
+            pointer_caps = pointer_caps.with_sleep_options_s(sleep_options_s());
         }
 
         let (rgb_caps, cached_rgb) = build_rgb_state(profile.lighting);
@@ -403,6 +407,12 @@ impl<T: HidTransport> PointerDevice for RazerDevice<T> {
         {
             snap = snap.with_lod(lod);
         }
+        if self.profile.has_battery
+            && let Ok(args) = self.exchange(&cmd_read_sleep(), None)
+            && let Some(seconds) = decode_sleep(&args)
+        {
+            snap = snap.with_sleep_timeout_s(seconds);
+        }
 
         Ok(snap)
     }
@@ -457,6 +467,12 @@ impl<T: HidTransport> PointerDevice for RazerDevice<T> {
     fn set_lod(&mut self, lod: LiftOffDistance) -> CoreResult<()> {
         self.pointer_caps.validate_lod(lod)?;
         self.exchange(&cmd_set_tracking_distance(lod)?, None)?;
+        Ok(())
+    }
+
+    fn set_sleep_timeout(&mut self, seconds: u16) -> CoreResult<()> {
+        self.pointer_caps.validate_sleep_timeout(seconds)?;
+        self.exchange(&cmd_set_sleep(seconds), None)?;
         Ok(())
     }
 }
@@ -606,6 +622,8 @@ mod tests {
         mock.push_feature_response(make_reply(0x00, 0xC0, TX_1F, &[0x00, 0x02]));
         // Lift-off: tracking = 1 (Medium)
         mock.push_feature_response(make_reply(0x0B, 0x85, TX_1F, &[0, 0, 1, 15, 10]));
+        // Sleep timer: 300 s
+        mock.push_feature_response(make_reply(0x07, 0x83, TX_1F, &[0x01, 0x2C]));
 
         let mut dev = RazerDevice::open(mock, false, None).unwrap();
         assert_eq!(dev.info().firmware_version.as_deref(), Some("v1.12"));
@@ -623,6 +641,7 @@ mod tests {
         assert_eq!(snap.dpi_stages[1].effective_y().value(), 1800);
         assert_eq!(snap.polling_rate, PollingRateHz::Hz4000);
         assert_eq!(snap.lod, Some(LiftOffDistance::Medium));
+        assert_eq!(snap.sleep_timeout_s, Some(300));
     }
 
     #[test]
@@ -723,6 +742,7 @@ mod virtual_tests {
                 ([0x04, 0x06], stages),
                 ([0x07, 0x00], filled(&[0, 200])),
                 ([0x07, 0x04], filled(&[0, 0])),
+                ([0x07, 0x03], filled(&[0x01, 0x2C])),
                 ([0x0B, 0x0B], filled(&[0, 4, 1, 1])),
             ]);
             // Each model answers only the polling command that its catalogue entry names.
