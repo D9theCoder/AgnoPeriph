@@ -65,7 +65,7 @@ crates/ui            ─────▶ crates/winsys
 
 | Crate | Package Name | Responsibility | Allowed Dependencies |
 | --- | --- | --- | --- |
-| `crates/core` | `agnoperiph-core` | Brand-agnostic hardware traits (`Peripheral`, `PointerDevice`, `HallEffectKeyboard`, `RgbController`, `BatteryMonitor`, `ProfileManager`), strongly typed validated models, `DeviceRegistry`. | Pure Rust only (`serde`, `thiserror`). **Zero** `hidapi`, OS, or UI dependencies. `#![forbid(unsafe_code)]`. |
+| `crates/core` | `agnoperiph-core` | Brand-agnostic hardware traits (`Peripheral`, `PointerDevice`, `ButtonController`, `HallEffectKeyboard`, `RgbController`, `BatteryMonitor`, `ProfileManager`), strongly typed validated models, `DeviceRegistry`. | Pure Rust only (`serde`, `thiserror`). **Zero** `hidapi`, OS, or UI dependencies. `#![forbid(unsafe_code)]`. |
 | `crates/transport` | `agnoperiph-transport` | `HidTransport`, `HidEnumerator`, `GuardedTransport` (`--dry-run`, `PacketValidator`, `PacketSink`), `HidapiTransport`, deterministic `MockHidTransport`, stateful `VirtualHidDevice`, reusable `conformance` checks. | `agnoperiph-core`, `hidapi`, `thiserror`, `serde`, `tracing`, `hex`. |
 | `crates/drivers/driver-logitech` | `agnoperiph-driver-logitech` | Logitech HID++ 1.0 / 2.0 mice & keyboards. | `agnoperiph-core`, `agnoperiph-transport`, `thiserror`, `tracing`, `hex`. |
 | `crates/drivers/driver-lamzu` | `agnoperiph-driver-lamzu` | Lamzu Atlantis (CompX) mice. `driver-xvi` serves the Aurora mice. | `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-driver-compx` (frame codec), `thiserror`, `tracing`, `hex`. |
@@ -84,7 +84,7 @@ crates/ui            ─────▶ crates/winsys
 | `crates/drivers/driver-hyperx` | `agnoperiph-driver-hyperx` | HyperX Pulsefire Haste 2 mice. | `agnoperiph-core`, `agnoperiph-transport`. |
 | `crates/drivers/driver-vaxee` | `agnoperiph-driver-vaxee` | VAXEE wireless mice. | `agnoperiph-core`, `agnoperiph-transport`. |
 | `crates/winsys` | `agnoperiph-winsys` | Safe wrappers over Win32 calls, one module per facility (`instance`: single running instance and show requests; `processes`: running process names from a Toolhelp32 snapshot; `foreground`: a `SetWinEventHook` notice of foreground window changes, on its own thread). The only crate allowed to use `unsafe`. | `windows-sys`. No workspace crates. |
-| `crates/cli` | `agnoperiph-cli` | Headless CLI (`list`, `probe`, `get`, `set`, `--dry-run`, `--trace-hex`, `--json`). | `agnoperiph-core`, `agnoperiph-transport`, drivers, `clap`, `anyhow`, `serde_json`, `tracing-subscriber`. `#![forbid(unsafe_code)]`. |
+| `crates/cli` | `agnoperiph-cli` | Headless CLI (`list`, `probe`, `set`, `rgb`, `keymap`, `export`, `import`, `--dry-run`, `--trace-hex`, `--json`). | `agnoperiph-core`, `agnoperiph-transport`, drivers, `clap`, `anyhow`, `serde_json`, `tracing-subscriber`. `#![forbid(unsafe_code)]`. |
 | `crates/ui` | `agnoperiph` | Native Windows GPU frontend (active workspace member). | **`gpui-kit = "0.11.0"`** (single UI dependency), `agnoperiph-core`, `agnoperiph-transport`, `agnoperiph-winsys`, drivers. `#![forbid(unsafe_code)]`. |
 
 ---
@@ -99,7 +99,7 @@ crates/ui            ─────▶ crates/winsys
   - Boolean readers use `is_*` or `has_*`; avoid `can_*`. Spell the readonly state as `readonly` (one word).
   - Use `DeviceId` (stable across sessions/frames) as the domain identity and GPUI `ElementId` seed—never mutable list indices.
 - **Capability-Driven Composition:**
-  - UI and CLI code must render and dispatch purely via `Peripheral::capabilities()` and `as_pointer()`, `as_hall_effect()`, `as_rgb()`, `as_battery()`, `as_profiles()`. Never hardcode vendor-specific UI branches when a capability trait expresses the feature.
+  - UI and CLI code must render and dispatch purely via `Peripheral::capabilities()` and `as_pointer()`, `as_hall_effect()`, `as_rgb()`, `as_battery()`, `as_profiles()`, `as_buttons()`. Never hardcode vendor-specific UI branches when a capability trait expresses the feature.
 
 ### 4.1 Driver Reliability & Unowned-Hardware Hygiene
 When implementing or maintaining drivers for hardware you cannot test physically, follow these rules:
@@ -115,7 +115,7 @@ When implementing or maintaining drivers for hardware you cannot test physically
 ### 4.2 Simulated Devices for Unowned Hardware
 The maintainer owns almost none of the supported mice. Every new driver must therefore pass these three layers before it is registered:
 1. **Simulated firmware:** implement `agnoperiph_transport::VirtualFirmware` in the driver's tests and open the real driver on a `VirtualHidDevice`. The simulator keeps settings in memory, so a write followed by a read proves both directions. Write it from the protocol document, not from the driver's encoder. Make it panic on a command that the document does not list.
-2. **Conformance:** run `conformance::check_pointer_round_trip` for every catalog entry, and `conformance::call_every_setter` in dry-run mode with an assertion that no write reached the device. Add the hostile states from §4.1 (notification noise, stale reply, busy, asleep, silent).
+2. **Conformance:** run `conformance::check_pointer_round_trip` (and `check_button_round_trip` where the mouse has buttons) for every catalog entry, and `conformance::call_every_setter` in dry-run mode with an assertion that no write reached the device. Add the hostile states from §4.1 (notification noise, stale reply, busy, asleep, silent).
 3. **Independent evidence:** compare the encoders with bytes that this repository did not make, such as output from the reference project's encoder (`driver-compx/fixtures/dpi-vectors.txt`) or measured replies published by the reference (`driver-vaxee`).
 
 A simulator proves that the driver agrees with the documentation. It does not prove that the documentation agrees with the mouse. Mark such support as *simulator-tested* in `README.md` until a user confirms it on hardware, and ask that user for a `--trace-hex` log to add as a regression test.
@@ -213,6 +213,8 @@ For UI changes, also run and view the screenshots (§6.1):
 ```powershell
 cargo test -p agnoperiph --test visual -- --ignored --nocapture
 ```
+
+CI runs the same three commands (`.github/workflows/check.yml`), and a release publishes only after they pass.
 
 ### 7.1 Target Directory & Build Cache Hygiene
 - `Cargo.toml` sets `[profile.dev] debug = "line-tables-only"` for dependencies, workspace crates and test binaries. It keeps Windows `.pdb`/`.rlib` sizes manageable while panics and backtraces keep file and line numbers.

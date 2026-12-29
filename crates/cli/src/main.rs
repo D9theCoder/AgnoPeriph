@@ -2,12 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+mod profile_file;
+mod settings;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agnoperiph_core::{
-    BatteryStatus, DebounceMs, DeviceInfo, DeviceRegistry, DpiStage, DpiValue, HallEffectSnapshot,
-    KeyIndex, KeymapSnapshot, LiftOffDistance, MacroSlot, Peripheral, PointerSnapshot,
-    PollingRateHz, ProfileSlot, ProfileSnapshot, RapidTriggerConfig, RgbSnapshot,
+    BatteryStatus, ButtonBinding, ButtonSnapshot, DebounceMs, DeviceInfo, DeviceRegistry, DpiStage,
+    DpiValue, HallEffectSnapshot, KeyIndex, KeymapSnapshot, LiftOffDistance, MacroSlot, Peripheral,
+    PointerSnapshot, PollingRateHz, ProfileSlot, ProfileSnapshot, RapidTriggerConfig, RgbSnapshot,
     TravelHundredthsMm,
 };
 use agnoperiph_driver_asus::AsusDevice;
@@ -129,6 +133,19 @@ enum Command {
         #[arg(long)]
         ripple_control: Option<bool>,
 
+        /// Set the idle time before the mouse sleeps, in seconds (0 = never).
+        #[arg(long)]
+        sleep_s: Option<u16>,
+
+        /// Rotate the sensor by whole degrees (negative turns left).
+        #[arg(long, allow_hyphen_values = true)]
+        angle_deg: Option<i8>,
+
+        /// Assign a mouse button as <button>=<action>, for example back=disabled or
+        /// forward=key:ctrl+c (repeatable).
+        #[arg(long = "button", value_parser = settings::parse_button, value_name = "BUTTON=ACTION")]
+        buttons: Vec<ButtonBinding>,
+
         /// Select onboard profile slot (zero-based index).
         #[arg(long)]
         profile_slot: Option<u8>,
@@ -153,6 +170,58 @@ enum Command {
         #[arg(long)]
         rt_release_hundredths_mm: Option<u16>,
     },
+
+    /// Change the lighting of a peripheral (use --dry-run first!).
+    Rgb {
+        #[command(flatten)]
+        target: Target,
+
+        #[command(flatten)]
+        args: settings::RgbArgs,
+    },
+
+    /// Show the key bindings of one layer, or change some of them (use --dry-run first!).
+    Keymap {
+        #[command(flatten)]
+        target: Target,
+
+        #[command(flatten)]
+        args: settings::KeymapArgs,
+    },
+
+    /// Save every setting of a peripheral as a profile file that the app can import.
+    Export {
+        #[command(flatten)]
+        target: Target,
+
+        /// Profile name stored in the file. The default is the model name.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// File to write. Without it, the JSON goes to standard output.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+
+    /// Write a profile file to a peripheral (use --dry-run first!).
+    Import {
+        #[command(flatten)]
+        target: Target,
+
+        /// Profile file from the app or from `export`.
+        file: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::Args)]
+struct Target {
+    /// Target USB Vendor ID (hex, e.g. 0x046D or 0x3554).
+    #[arg(long, value_parser = parse_u16_hex)]
+    vid: u16,
+
+    /// Target USB Product ID (hex).
+    #[arg(long, value_parser = parse_u16_hex)]
+    pid: u16,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +230,7 @@ struct ProbedDeviceReport {
     info: DeviceInfo,
     battery: Option<BatteryStatus>,
     pointer: Option<PointerSnapshot>,
+    buttons: Option<ButtonSnapshot>,
     hall_effect: Option<HallEffectSnapshot>,
     keymap: Option<KeymapSnapshot>,
     macros: Option<Vec<MacroSlot>>,
@@ -197,6 +267,9 @@ fn main() -> Result<()> {
             motion_sync,
             angle_snapping,
             ripple_control,
+            sleep_s,
+            angle_deg,
+            buttons,
             profile_slot,
             actuation_hundredths_mm,
             key_index,
@@ -204,9 +277,8 @@ fn main() -> Result<()> {
             rt_press_hundredths_mm,
             rt_release_hundredths_mm,
         } => run_set(
-            vid,
-            pid,
-            SetParams {
+            Target { vid, pid },
+            &SetParams {
                 dpi,
                 polling_rate,
                 lod_tenths_mm,
@@ -214,6 +286,9 @@ fn main() -> Result<()> {
                 motion_sync,
                 angle_snapping,
                 ripple_control,
+                sleep_s,
+                angle_deg,
+                buttons,
                 profile_slot,
                 actuation_hundredths_mm,
                 key_index,
@@ -224,10 +299,35 @@ fn main() -> Result<()> {
             cli.dry_run,
             &sink,
         ),
+        Command::Rgb { target, args } => {
+            let mut peripheral = open_target(target, cli.dry_run, &sink)?;
+            args.apply(peripheral.as_mut(), cli.dry_run)
+        }
+        Command::Keymap { target, args } => {
+            let mut peripheral = open_target(target, cli.dry_run, &sink)?;
+            args.apply(peripheral.as_mut(), cli.dry_run)
+        }
+        Command::Export {
+            target,
+            name,
+            output,
+        } => {
+            let mut peripheral = open_target(target, cli.dry_run, &sink)?;
+            profile_file::export(peripheral.as_mut(), name.as_deref(), output.as_deref())
+        }
+        Command::Import { target, file } => {
+            let profile = profile_file::read(&file)?;
+            let mut peripheral = open_target(target, cli.dry_run, &sink)?;
+            let written = profile_file::import(peripheral.as_mut(), &profile, cli.dry_run)?;
+            if written.is_empty() {
+                bail!("nothing in this file applies to the device");
+            }
+            println!("Imported {} (dry_run={}).", written.join(", "), cli.dry_run);
+            Ok(())
+        }
     }
 }
 
-#[derive(Clone, Copy)]
 struct SetParams {
     dpi: Option<u32>,
     polling_rate: Option<u16>,
@@ -236,6 +336,9 @@ struct SetParams {
     motion_sync: Option<bool>,
     angle_snapping: Option<bool>,
     ripple_control: Option<bool>,
+    sleep_s: Option<u16>,
+    angle_deg: Option<i8>,
+    buttons: Vec<ButtonBinding>,
     profile_slot: Option<u8>,
     actuation_hundredths_mm: Option<u16>,
     key_index: Option<u16>,
@@ -366,6 +469,10 @@ impl HidTransport for BoxedTransport {
         timeout: std::time::Duration,
     ) -> agnoperiph_transport::TransportResult<usize> {
         self.0.read_input_report(buf, timeout)
+    }
+
+    fn drain_input_reports(&mut self) -> agnoperiph_transport::TransportResult<usize> {
+        self.0.drain_input_reports()
     }
 
     fn send_feature_report(&mut self, report: &[u8]) -> agnoperiph_transport::TransportResult<()> {
@@ -563,6 +670,15 @@ fn collect_probe_report(driver_id: String, peripheral: &mut dyn Peripheral) -> P
                 None
             }
         });
+    let buttons = peripheral
+        .as_buttons_mut()
+        .and_then(|b| match b.read_buttons() {
+            Ok(snap) => Some(snap),
+            Err(err) => {
+                warnings.push(format!("buttons: {err}"));
+                None
+            }
+        });
     let hall_effect =
         peripheral
             .as_hall_effect_mut()
@@ -615,6 +731,7 @@ fn collect_probe_report(driver_id: String, peripheral: &mut dyn Peripheral) -> P
         info: peripheral.info().clone(),
         battery,
         pointer,
+        buttons,
         hall_effect,
         keymap,
         macros,
@@ -685,6 +802,22 @@ fn print_single_probe_report(report: &ProbedDeviceReport) {
                 ptr.lod, ptr.debounce_ms, ptr.motion_sync
             );
         }
+    }
+    if let Some(ptr) = &report.pointer
+        && (ptr.sleep_timeout_s.is_some() || ptr.angle_tuning_deg.is_some())
+    {
+        println!(
+            "  Idle     : sleep={:?} s, angle={:?} deg",
+            ptr.sleep_timeout_s, ptr.angle_tuning_deg
+        );
+    }
+    if let Some(buttons) = &report.buttons {
+        let bindings: Vec<String> = buttons
+            .bindings
+            .iter()
+            .map(|b| format!("{}={}", b.button.slug(), b.action))
+            .collect();
+        println!("  Buttons  : {}", bindings.join(", "));
     }
     if let Some(he) = &report.hall_effect {
         print_hall_effect_summary(he);
@@ -763,15 +896,14 @@ fn print_hall_effect_summary(he: &HallEffectSnapshot) {
     }
 }
 
-fn run_set(
-    vid: u16,
-    pid: u16,
-    params: SetParams,
+/// Opens the first supported interface of the peripheral.
+fn open_target(
+    Target { vid, pid }: Target,
     dry_run: bool,
     sink: &Arc<dyn PacketSink>,
-) -> Result<()> {
+) -> Result<Box<dyn Peripheral>> {
     eprintln!(
-        "Reminder: Fully exit official vendor apps (G Hub, Razer Synapse, ATK HUB, Lamzu, Pulsar, Wootility, etc.) before live HID writes (dry_run={dry_run})."
+        "Reminder: Fully exit official vendor apps (G Hub, Razer Synapse, ATK HUB, Lamzu, Pulsar, Wootility, etc.) before live HID access (dry_run={dry_run})."
     );
 
     let enumerator = HidapiEnumerator::new();
@@ -780,7 +912,6 @@ fn run_set(
         .context("failed to enumerate Windows HID interfaces")?;
     let registry = build_registry();
 
-    let mut target = None;
     for desc in &devices {
         if desc.vid != vid || desc.pid != pid {
             continue;
@@ -792,14 +923,19 @@ fn run_set(
             && let Ok(peripheral) =
                 open_matched_driver(&matched.driver_id, transport, dry_run, Arc::clone(sink))
         {
-            target = Some(peripheral);
-            break;
+            return Ok(peripheral);
         }
     }
+    bail!("no supported peripheral answered at VID=0x{vid:04X} PID=0x{pid:04X}")
+}
 
-    let mut peripheral = target.with_context(|| {
-        format!("no supported peripheral answered at VID=0x{vid:04X} PID=0x{pid:04X}")
-    })?;
+fn run_set(
+    target: Target,
+    params: &SetParams,
+    dry_run: bool,
+    sink: &Arc<dyn PacketSink>,
+) -> Result<()> {
+    let mut peripheral = open_target(target, dry_run, sink)?;
 
     if let Some(dpi) = params.dpi {
         let ptr = peripheral
@@ -863,6 +999,26 @@ fn run_set(
         println!("Applied ripple_control={enabled} (dry_run={dry_run}).");
     }
 
+    if let Some(seconds) = params.sleep_s {
+        let ptr = peripheral
+            .as_pointer_mut()
+            .context("device does not expose PointerDevice capability")?;
+        ptr.set_sleep_timeout(seconds)?;
+        println!("Applied sleep timer={seconds} s (dry_run={dry_run}).");
+    }
+
+    if let Some(degrees) = params.angle_deg {
+        let ptr = peripheral
+            .as_pointer_mut()
+            .context("device does not expose PointerDevice capability")?;
+        ptr.set_angle_tuning(degrees)?;
+        println!("Applied angle={degrees} deg (dry_run={dry_run}).");
+    }
+
+    if !params.buttons.is_empty() {
+        settings::apply_buttons(peripheral.as_mut(), &params.buttons, dry_run)?;
+    }
+
     if let Some(slot) = params.profile_slot {
         let prof = peripheral
             .as_profiles_mut()
@@ -876,7 +1032,7 @@ fn run_set(
 
 fn apply_hall_effect_set_params(
     peripheral: &mut dyn Peripheral,
-    params: SetParams,
+    params: &SetParams,
     dry_run: bool,
 ) -> Result<()> {
     if let Some(hundredths) = params.actuation_hundredths_mm {
