@@ -553,8 +553,8 @@ fn zone_support(app: &AgnoPeriphApp, rgb: &RgbState, state: RgbZoneState) -> Zon
             || effect_color(state.effect).is_some(),
             |p| p.supports_color,
         ),
-        speed: preset.as_ref().map_or_else(
-            || !matches!(state.effect, RgbEffect::Off | RgbEffect::Static { .. }),
+        speed: preset.as_ref().map_or(
+            !matches!(state.effect, RgbEffect::Off | RgbEffect::Static { .. }),
             |p| p.supports_speed,
         ),
         colorful: preset.as_ref().is_some_and(|p| p.supports_colorful),
